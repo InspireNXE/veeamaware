@@ -13,7 +13,8 @@ Periodic watcher (the "VeeamAware Watch" scheduled task, every watch.intervalMin
   * server health: Veeam services stopped longer than firstAlertAfterMinutes, sessions that appear stuck, and the
     watcher itself failing several runs in a row (quiet while Veeam upgrades or maintenance mode is on)
 
-and then starts any digest whose schedule is due (Invoke-VeeamAwareDigest.ps1 -Scheduled).
+and then starts any digest whose schedule is due (Invoke-VeeamAwareDigest.ps1 -Scheduled). With watch.enabled = false
+the checks above are skipped but the task still starts due digests.
 The first run records what already exists without sending it, so installing VeeamAware does not flood targets.
 #>
 [CmdletBinding()]
@@ -27,7 +28,23 @@ $config = Get-VAConfig @cfgArgs
 Initialize-VALog -Name 'watch' -Level $config.logging.level -RetentionDays $config.logging.retentionDays
 Write-VAConfigWarnings
 $w = $config.watch
-if (-not $w.enabled) { Write-VALog 'Watcher disabled in config.'; return }
+
+function Start-DueDigests {
+    # A separate process, only when a digest is due or still needs its first baseline.
+    if ($WhatIf) { return }
+    $state = Read-VAState
+    $pending = @(Get-VADueDigests -Config $config -State $state)
+    if ($pending) {
+        $digestArgs = @('-NoProfile', '-NonInteractive', '-File', (Join-Path $PSScriptRoot 'Invoke-VeeamAwareDigest.ps1'), '-Scheduled')
+        if ($ConfigPath) { $digestArgs += @('-ConfigPath', $ConfigPath) }
+        & (Join-Path $PSHOME 'pwsh.exe') @digestArgs
+        if ($LASTEXITCODE) { Write-VALog "Digest run exited with $LASTEXITCODE (see the digest log)" -Level Warning }
+    }
+}
+
+# Digests have no scheduler of their own, so they still run when the checks are off. No VBR connection, no health
+# or flapping state, and lastWatchUtc stays put on these passes.
+if (-not $w.enabled) { Write-VALog 'Watcher checks are off (watch.enabled = false); only digests run.'; Start-DueDigests; return }
 
 $now = [datetimeoffset]::UtcNow
 try { $state = Read-VAState }
@@ -42,6 +59,7 @@ $since = if ($firstRun) { $now.AddMinutes(-[int]$w.intervalMinutes) } else {
     if ($from -lt $now.AddDays(-7)) { $now.AddDays(-7) } else { $from }
 }
 $script:sent = 0
+$sendFailed = $false; $sendError = $null   # an event could not be delivered; the pass still completes, then exits 1
 $hs = $w.health
 $health = $state.health
 $quiet = [pscustomobject]@{ Quiet = $false; Upgrading = $false; Reason = $null; Events = @() }
@@ -68,13 +86,17 @@ function Send-FlapSettled {
     catch { Write-VALog "Flapping check failed: $($_.Exception.Message)" -Level Warning }
 }
 
-function Send-HealthEvents([object[]]$Events, [string]$AlertedKey) {
-    <# Sends health events; if none could be delivered, forgets the "alerted" marks so the next run retries. #>
-    $before = if ($AlertedKey) { @($health[$AlertedKey]) } else { $null }
+function Get-HealthSnapshot([string[]]$Keys) {
+    # Shallow is enough: the Update-VA*Health functions replace nested values instead of changing them in place.
+    $snap = @{}; foreach ($k in $Keys) { $snap[$k] = $health[$k] }; $snap
+}
+
+function Send-HealthEvents([object[]]$Events, [hashtable]$Snapshot) {
+    <# Sends health events; if one could not be delivered, puts the snapshotted health keys back so the next run retries. #>
     try { foreach ($e in @($Events | Where-Object { $_ })) { Send-WatchEvent $e } }
     catch {
         Write-VALog "Health alert not delivered: $($_.Exception.Message)" -Level Warning
-        if ($AlertedKey) { $health[$AlertedKey] = @($health[$AlertedKey] | Where-Object { $before -contains $_ }) }
+        if ($Snapshot) { foreach ($k in $Snapshot.Keys) { $health[$k] = $Snapshot[$k] } }
     }
 }
 
@@ -83,13 +105,15 @@ if ($hs.enabled) {
     try {
         $services = if ($hs.services.enabled) { @(Get-VAServiceSnapshot $hs.services) } else { @() }
         $servicesDown = @($services | Where-Object { $_.Status -ne 'Running' }).Count -gt 0
+        $snap = Get-HealthSnapshot 'vbrVersion'   # a lost version-change card is retried; quietUntil stays so the upgrade still settles
         $quiet = Update-VAQuietState -Settings $hs -Signals (Get-VAUpgradeSignals $hs.upgrade) -Health $health -Now $now -ServicesDown $servicesDown
         if ($quiet.Quiet) { Write-VALog "Health alerts quiet: $($quiet.Reason)" }
-        Send-HealthEvents $quiet.Events
+        Send-HealthEvents $quiet.Events $snap
         if ($hs.services.enabled) {
+            $snap = Get-HealthSnapshot 'servicesAlerted', 'servicesAlertedAt', 'servicesReminders', 'servicesUpSince', 'servicesOutageSince'
             $r = Update-VAServiceHealth -Settings $hs.services -Services $services -Health $health -Now $now -Quiet:$quiet.Quiet -Timing (Get-VAHealthTiming $hs 'services') -StopReason { param($svc, $since) Get-VAServiceStopReason -Service $svc -Since $since }
             if ($r.Down) { Write-VALog "Not running: $(($r.Down | ForEach-Object { "$($_.Name) ($($_.Status))" }) -join ', ')" -Level Warning }
-            Send-HealthEvents $r.Events 'servicesAlerted'
+            Send-HealthEvents $r.Events $snap
         }
     }
     catch { Write-VALog "Health check failed: $($_.Exception.Message)" -Level Warning }
@@ -118,16 +142,18 @@ try {
     # ---- Sessions no hook reported (and, from the same list, sessions that appear stuck) ----------------
     $wantStuck = $hs.enabled -and $hs.sessions.enabled
     # An empty list comes back as $null just like a failed read, so whether the read worked is tracked apart.
-    $sessions = @(); $listRead = @{ Ok = $false }
+    $sessions = @(); $listRead = @{ Ok = $false }; $sessionSendFailed = $false
     if ($w.missedSessions -or $wantStuck) {
         $sessions = @(Test-VARestOptional -What 'recent sessions' { $list = @(Get-VASessions -EndedAfter $since); $listRead.Ok = $true; $list } | Where-Object { $_ })
     }
     if ($wantStuck -and $listRead.Ok) {
         $typical = { param($s) if ("$($s.jobId)") { Get-VATypicalDuration -JobId "$($s.jobId)" } }
-        $r = Update-VAStuckSessions -Settings $hs.sessions -Sessions @($sessions | Where-Object { Test-VAReportableSession $_ }) `
+        $snap = Get-HealthSnapshot 'stuckAlerted', 'sessionProgress'
+        # Running sessions are what can be stuck, so no state filter here.
+        $r = Update-VAStuckSessions -Settings $hs.sessions -Sessions @($sessions | Where-Object { Test-VAReportableSession $_ -AnyState }) `
             -Health $health -Now $now -Quiet:$quiet.Quiet -TypicalDuration $typical -Timing (Get-VAHealthTiming $hs 'sessions')
         foreach ($e in $r.Events) { Write-VALog "Session appears stuck: $($e.details.jobName) ($($e.details.reason))" -Level Warning }
-        Send-HealthEvents $r.Events 'stuckAlerted'
+        Send-HealthEvents $r.Events $snap
     }
     if ($w.missedSessions) {
         foreach ($s in @($sessions | Where-Object { Test-VAReportableSession $_ })) {
@@ -148,7 +174,16 @@ try {
                 Send-WatchEvent (New-VASessionEvent -Config $config -Summary $summary)
                 Write-VALog "Session $id ($($s.name): $($summary.Result)) sent by the watcher (rule '$($route.Rule)')"
             }
-            catch { if (-not $WhatIf) { Remove-VANotifiedSession $id }; throw }
+            catch {
+                # One bad session must not stop the other checks. Release the claim and keep sessionsSeenUtc where
+                # it is so a later run retries it. The pass still counts as failed (exit 1, watcher health) at the end.
+                $why = $_.Exception.Message
+                if (-not $WhatIf) { Remove-VANotifiedSession $id }
+                Write-VALog "Session $id not sent, will retry next run: $why" -Level Error
+                $sessionSendFailed = $true; $sendFailed = $true; if (-not $sendError) { $sendError = $why }
+                # Targets unreachable: every further send would burn a full retry cycle. Bad data in one session: carry on.
+                if ($why -like 'All targets failed*') { break }
+            }
         }
     }
 
@@ -157,21 +192,33 @@ try {
         $events = Test-VARestOptional -What 'malware events' { Get-VAMalwareEvents }
         if ($null -ne $events) {
             $seen = [System.Collections.Generic.HashSet[string]]::new([string[]]@($state.seenMalwareEvents))
-            # The seen list is capped, so an event older than a day before the newest one already seen counts as
-            # seen too; otherwise ids trimmed off the list would alert again on every run.
+            # Once the seen list is at its cap, ids get trimmed off it, so an event older than a day before the
+            # newest one recorded counts as seen too; otherwise trimmed ids would alert again on every run.
+            $capped = $seen.Count -ge (Get-VAMaxRemembered)
             $high = ConvertTo-VADate $state.malwareHighWaterUtc
             $when = { param($e) ConvertTo-VADate (Get-VAProp $e 'detectionTimeUtc' (Get-VAProp $e 'creationTime')) }
             $new = @($events | Where-Object {
-                    $_ -and $_.id -and -not $seen.Contains("$($_.id)") -and -not ($high -and (& $when $_) -and (& $when $_) -lt $high.AddDays(-1))
+                    $_ -and $_.id -and -not $seen.Contains("$($_.id)") -and -not ($capped -and $high -and (& $when $_) -and (& $when $_) -lt $high.AddDays(-1))
                 })
-            $latest = @(@($events | ForEach-Object { & $when $_ }) + @($high) | Where-Object { $_ } | Sort-Object | Select-Object -Last 1)
             $done = [System.Collections.Generic.List[string]]::new()
             try {
                 if ($firstRun) { Write-VALog "First run: recording $($new.Count) existing malware event(s) without sending"; $new | ForEach-Object { $done.Add("$($_.id)") } }
-                else { foreach ($e in $new) { Send-WatchEvent (New-VAMalwareAlertEvent $e); $done.Add("$($e.id)") } }
+                else {
+                    foreach ($e in $new) {
+                        # A malformed event must not hide the rest; it stays unseen and is retried next run.
+                        try { Send-WatchEvent (New-VAMalwareAlertEvent $e); $done.Add("$($e.id)") }
+                        catch {
+                            Write-VALog "Malware event $($e.id) not sent, will retry next run: $($_.Exception.Message)" -Level Error
+                            $sendFailed = $true; if (-not $sendError) { $sendError = $_.Exception.Message }
+                        }
+                    }
+                }
             }
             finally {
-                # Record what was sent even if a later one failed, so those don't go out again.
+                # Record what was sent even if a later one failed, so those don't go out again. The high-water mark
+                # only moves over events that are recorded as seen, never over one that failed to send.
+                $recorded = @($events | Where-Object { $_ -and $_.id -and ($seen.Contains("$($_.id)") -or $done.Contains("$($_.id)")) })
+                $latest = @(@($recorded | ForEach-Object { & $when $_ }) + @($high) | Where-Object { $_ } | Sort-Object | Select-Object -Last 1)
                 if (-not $WhatIf -and ($done.Count -or $latest)) {
                     $ids = $done.ToArray(); $hw = if ($latest) { $latest[0].ToString('o') } else { $null }
                     Update-VAState { param($s) $s.seenMalwareEvents = @($s.seenMalwareEvents) + $ids; if ($hw) { $s.malwareHighWaterUtc = $hw } } | Out-Null
@@ -189,7 +236,7 @@ try {
             $seen = [System.Collections.Generic.List[object]]::new()
             foreach ($r in @($repos | Where-Object { $_ })) {
                 $info = Get-VARepositoryInfo $r
-                if (@($w.repositories.exclude | Where-Object { $_ -and $info.Name -like $_ })) { continue }
+                if (@($w.repositories.exclude | Where-Object { $_ -and ($info.Name -eq $_ -or $info.Name -like $_) })) { continue }
                 $seen.Add($info)
                 Add-VARepositoryTrendInfo -Infos @($info) -State $state
                 $level = Get-VARepositoryLevel $info $w.repositories
@@ -197,7 +244,9 @@ try {
                 $levels[$info.Id] = $level
                 $worse = $rank[$level] -gt $rank[$prev]
                 $recovered = $level -eq 'ok' -and $prev -ne 'ok' -and $w.repositories.notifyRecovery
-                if ($worse -or $recovered) {
+                # offline -> low on space is neither worse nor recovered by rank, but it is news. (offline -> ok is "recovered".)
+                $backOnline = $prev -eq 'offline' -and $level -notin 'offline', 'ok'
+                if ($worse -or $recovered -or $backOnline) {
                     Send-WatchEvent (New-VARepositoryAlertEvent -Info $info -Level $level -PreviousLevel $prev)
                     Write-VALog "Repository $($info.Name): $prev -> $level ($($info.PercentFree)% free)"
                 }
@@ -241,25 +290,44 @@ try {
         if ($null -ne $auth) {
             $seen = @($state.seenAuthEvents)
             $pending = @($auth | Where-Object { $_ -and $_.id -and $seen -notcontains "$($_.id)" -and "$(Get-VAProp $_ 'state')" -match 'Pending|Waiting|^$' })
-            if (-not $firstRun) { foreach ($e in $pending) { Send-WatchEvent (New-VAAuthorizationAlertEvent $e) } }
-            if ($pending -and -not $WhatIf) {
-                $ids = @($pending | ForEach-Object { "$($_.id)" })
-                Update-VAState { param($s) $s.seenAuthEvents = @($s.seenAuthEvents) + $ids } | Out-Null
+            $done = [System.Collections.Generic.List[string]]::new()
+            try {
+                if ($firstRun) { foreach ($e in $pending) { $done.Add("$($e.id)") } }
+                else { foreach ($e in $pending) { Send-WatchEvent (New-VAAuthorizationAlertEvent $e); $done.Add("$($e.id)") } }
+            }
+            finally {
+                # Record what was sent even if a later one failed, so those don't go out again.
+                if ($done.Count -and -not $WhatIf) {
+                    $ids = $done.ToArray()
+                    Update-VAState { param($s) $s.seenAuthEvents = @($s.seenAuthEvents) + $ids } | Out-Null
+                }
             }
         }
     }
 
-    if ($hs.enabled) { Send-HealthEvents (Update-VAWatcherHealth -Settings $hs.watcher -Health $health -Now $now -Timing (Get-VAHealthTiming $hs 'watcher')).Events }
+    if ($hs.enabled) {
+        if ($sendFailed -and -not $WhatIf) {
+            # Failing deliveries count as a failed run, so they neither reset the failure count nor send "recovered".
+            $snap = Get-HealthSnapshot 'watchAlerted', 'watchAlertedAt', 'watchReminders'
+            $r = Update-VAWatcherHealth -Settings $hs.watcher -Health $health -Now $now -Failed -ErrorMessage $sendError -Quiet:($quiet.Quiet -or $servicesDown) -Timing (Get-VAHealthTiming $hs 'watcher') -LastGood $state.lastWatchUtc
+            Send-HealthEvents $r.Events $snap
+            if ($r.Events) { Write-VALog "Watcher has failed $($health.watchFailures) runs in a row; alert sent" -Level Warning }
+        }
+        else {
+            $snap = Get-HealthSnapshot 'watchFailures', 'watchFailingSince', 'watchLastError', 'watchAlerted', 'watchAlertedAt', 'watchReminders'
+            Send-HealthEvents (Update-VAWatcherHealth -Settings $hs.watcher -Health $health -Now $now -Timing (Get-VAHealthTiming $hs 'watcher')).Events $snap
+        }
+    }
     Send-FlapSettled
     if (-not $WhatIf) {
         if ($hs.enabled) { Save-VAHealthState $health }
         # The session window only moves on once the session list was actually read, so a failed read is
-        # covered by the next run instead of being skipped.
-        $sessionsRead = $listRead.Ok -or -not ($w.missedSessions -or $wantStuck)
+        # covered by the next run instead of being skipped. Same when a session failed to send: it is retried.
+        $sessionsRead = ($listRead.Ok -or -not ($w.missedSessions -or $wantStuck)) -and -not $sessionSendFailed
         Update-VAState { param($s) $s.lastWatchUtc = $now.ToString('o'); if ($sessionsRead) { $s.sessionsSeenUtc = $now.ToString('o') } } | Out-Null
-        if (-not $sessionsRead) { Write-VALog 'Session list not read this run; the next run looks back further to cover it.' -Level Warning }
+        if (-not $sessionsRead) { Write-VALog 'Session list not read (or a session failed to send) this run; the next run looks back further to cover it.' -Level Warning }
     }
-    Write-VALog "Watch pass complete: $script:sent delivery(ies)$(if ($firstRun) { ' (first run baseline)' })"
+    Write-VALog "Watch pass complete: $script:sent delivery(ies)$(if ($firstRun) { ' (first run baseline)' })$(if ($sendFailed) { ' (some events not delivered; exiting 1)' })"
 }
 catch {
     $err = $_
@@ -268,8 +336,9 @@ catch {
     if ($hs.enabled -and -not $WhatIf) {
         # Not counted while Veeam upgrades or its services are down: the service alert already covers that.
         try {
+            $snap = Get-HealthSnapshot 'watchAlerted', 'watchAlertedAt', 'watchReminders'   # the failure count itself is kept
             $r = Update-VAWatcherHealth -Settings $hs.watcher -Health $health -Now $now -Failed -ErrorMessage $err.Exception.Message -Quiet:($quiet.Quiet -or $servicesDown) -Timing (Get-VAHealthTiming $hs 'watcher') -LastGood $state.lastWatchUtc
-            Send-HealthEvents $r.Events
+            Send-HealthEvents $r.Events $snap
             if ($r.Events) { Write-VALog "Watcher has failed $($health.watchFailures) runs in a row; alert sent" -Level Warning }
             Save-VAHealthState $health
         }
@@ -287,16 +356,7 @@ finally {
 }
 
 # ---- Digests: a separate process, only when one is due or still needs its first baseline -----------------
-if (-not $WhatIf) {
-    $state = Read-VAState
-    $pending = @(Get-VADigests $config | Where-Object {
-            $d = Get-VADigestDue -Digest $_ -LastRun $state.digests["$($_.name)"] -Now ([datetimeoffset]::UtcNow)
-            $d.Due -or $d.Baseline
-        })
-    if ($pending) {
-        $digestArgs = @('-NoProfile', '-NonInteractive', '-File', (Join-Path $PSScriptRoot 'Invoke-VeeamAwareDigest.ps1'), '-Scheduled')
-        if ($ConfigPath) { $digestArgs += @('-ConfigPath', $ConfigPath) }
-        & (Join-Path $PSHOME 'pwsh.exe') @digestArgs
-        if ($LASTEXITCODE) { Write-VALog "Digest run exited with $LASTEXITCODE (see the digest log)" -Level Warning }
-    }
-}
+Start-DueDigests
+
+# The pass finished (digests included); a delivery that failed along the way still makes the run fail.
+if ($sendFailed -and -not $WhatIf) { exit 1 }

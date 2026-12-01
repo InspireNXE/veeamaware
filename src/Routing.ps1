@@ -29,11 +29,12 @@ function Test-VAJobMatch {
     $jobs = @(Get-VAProp $Match 'jobs' @()) | Where-Object { $_ }
     $types = @(Get-VAProp $Match 'jobTypes' @()) | Where-Object { $_ }
     $exclude = @(Get-VAProp $Match 'exclude' @()) | Where-Object { $_ }
-    if ($exclude | Where-Object { $JobName -like $_ }) { return $false }
-    if ($jobs -and -not ($jobs | Where-Object { $JobName -like $_ })) { return $false }
+    # -eq first: a name like "SQL [Prod]" must match itself even though [ ] are wildcard syntax
+    if ($exclude | Where-Object { $JobName -eq $_ -or $JobName -like $_ }) { return $false }
+    if ($jobs -and -not ($jobs | Where-Object { $JobName -eq $_ -or $JobName -like $_ })) { return $false }
     if ($types) {
         $friendly = Get-VAFriendlyType $SessionType
-        if (-not ($types | Where-Object { $SessionType -like $_ -or $friendly -like $_ })) { return $false }
+        if (-not ($types | Where-Object { $SessionType -eq $_ -or $SessionType -like $_ -or $friendly -eq $_ -or $friendly -like $_ })) { return $false }
     }
     return $true
 }
@@ -54,11 +55,13 @@ function Get-VARoute {
 }
 
 function Test-VAReportableSession {
-    <# A finished job session (not an infrastructure/rescan/scan session without a job). #>
-    param($Session)
+    <# A finished job session (not an infrastructure/rescan/scan session without a job); -AnyState also takes running ones. #>
+    param($Session, [switch]$AnyState)
+    if (-not $Session) { return $false }
     $empty = '00000000-0000-0000-0000-000000000000'
-    return ($Session -and "$($Session.state)" -eq 'Stopped' -and $Session.jobId -and "$($Session.jobId)" -ne $empty -and
-        "$($Session.sessionType)" -notmatch 'MalwareDetection|SecurityComplianceAnalyzer|Infrastructure|Rescan')
+    $jobId = "$(Get-VAProp $Session 'jobId' '')"
+    return (($AnyState -or "$(Get-VAProp $Session 'state' '')" -eq 'Stopped') -and $jobId -and $jobId -ne $empty -and
+        "$(Get-VAProp $Session 'sessionType' '')" -notmatch 'MalwareDetection|SecurityComplianceAnalyzer|Infrastructure|Rescan')
 }
 
 function Get-VASessionRoute {
@@ -112,8 +115,18 @@ function Get-VADigestDue {
     $occurrence = Get-VADigestOccurrence -Digest $Digest -Now $Now -TimeZone $TimeZone
     if ($last -ge $occurrence) { return @{ Due = $false; Baseline = $false; From = $null; To = $Now } }
     $period = Get-VADigestPeriod $Digest
-    $from = if (($Now - $last) -gt ($period + $period)) { $Now - $period } else { $last }
+    $floor = $Now - ($period + $period)
+    $from = if ($last -lt $floor) { $floor } else { $last }
     return @{ Due = $true; Baseline = $false; From = $from; To = $Now }
+}
+
+function Get-VADueDigests {
+    <# The enabled digests that are due now or still need their first baseline (what the watcher starts a digest run for). #>
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$State, [datetimeoffset]$Now = [datetimeoffset]::UtcNow)
+    @(Get-VADigests $Config | Where-Object {
+            $d = Get-VADigestDue -Digest $_ -LastRun $State.digests["$($_.name)"] -Now $Now
+            $d.Due -or $d.Baseline
+        })
 }
 
 function Test-VADigestWantsSession {

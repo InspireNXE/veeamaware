@@ -4,6 +4,8 @@
 $script:VAStatePath = Join-Path $script:VARoot 'state\state.json'
 $script:VAMaxRemembered = 2000
 
+function Get-VAMaxRemembered { $script:VAMaxRemembered }   # the cap on remembered ids (the watcher lives outside the module)
+
 function Set-VAStatePath { param([Parameter(Mandatory)][string]$Path) $script:VAStatePath = $Path }
 
 function New-VAState {
@@ -75,6 +77,7 @@ function Read-VAState {
         foreach ($r in @($state.repositorySpace[$id])) { if ($r -and $r['d'] -is [datetime]) { $r['d'] = $r['d'].ToString('yyyy-MM-dd') } }
     }
     # ConvertFrom-Json turns ISO timestamps into DateTime; keep them as ISO-8601 UTC strings.
+    $state.digests.Remove('Global\VeeamAware-State')   # stray marker written by an earlier build (dynamic-scope clash)
     foreach ($k in @($state.digests.Keys)) { $state.digests[$k] = ConvertTo-VAIsoString $state.digests[$k] }
     foreach ($k in 'lastWatchUtc', 'sessionsSeenUtc', 'malwareHighWaterUtc') { $state[$k] = ConvertTo-VAIsoString $state[$k] }
     $state.health = ConvertTo-VAHealthState $state.health
@@ -130,7 +133,8 @@ function Add-VANotifiedSession {
 
 function Set-VADigestLastRun {
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][datetimeoffset]$At)
-    Update-VAState { param($s) $s.digests[$Name] = $At.ToString('o') } | Out-Null
+    $digestName = $Name; $stamp = $At.ToString('o')   # Invoke-VAWithMutex has its own $Name; avoid the dynamic-scope clash
+    Update-VAState { param($s) $s.digests[$digestName] = $stamp } | Out-Null
 }
 
 function Remove-VANotifiedSession {

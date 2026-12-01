@@ -152,7 +152,10 @@ function Format-VAAnsi {
 function Format-VACodeBlock {
     param([string[]]$Lines, [bool]$Ansi)
     $lang = if ($Ansi) { 'ansi' } else { '' }
-    "``````$lang`n$($Lines -join "`n")`n``````"
+    # A ``` inside a line (an object named "vm```x") would close the block early; split it with zero-width spaces.
+    $zw = [string][char]0x200B
+    $safe = @($Lines | ForEach-Object { "$_" -replace '```', ('`' + $zw + '`' + $zw + '`') })
+    "``````$lang`n$($safe -join "`n")`n``````"
 }
 
 function Format-VADiscordParts {
@@ -541,6 +544,7 @@ function Send-VADiscordRaw {
         if ($code -eq 429) {
             $retry = 1.0
             try { $retry = [double](($resp.Content | ConvertFrom-Json).retry_after) } catch { }
+            $retry = [Math]::Min(60, $retry)   # same cap as Invoke-VAHttpJson
             Write-VALog "Discord rate limited, retrying in $retry s" -Level Warning
             Start-Sleep -Milliseconds ([int]($retry * 1000) + 250)
             continue

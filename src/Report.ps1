@@ -579,7 +579,7 @@ function New-VASessionReport {
         # quoted like any other log line, before the object errors they explain.
         if (-not $issues.Count) {
             $taskText = @($problems | ForEach-Object Message) -join ' '
-            foreach ($h in @(@(Get-VAProp $s 'Hints' @()) | Where-Object { $taskText -notlike "*$($_.Title)*" } | Select-Object -First 2)) {
+            foreach ($h in @(@(Get-VAProp $s 'Hints' @()) | Where-Object { -not $taskText.Contains("$($_.Title)", [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 2)) {
                 $quotes.Add([ordered]@{ icon = $(if ($h.Status -match 'Fail|Error') { '❌' } else { '⚠️' }); text = Limit-VAText ($h.Title -replace '\s+', ' ') 300 })
             }
         }

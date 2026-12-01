@@ -26,15 +26,24 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'src\VeeamAware.psm1') -Force
-$config = Get-VAConfig
-if ($Channel -and "$($config.update.channel)" -ne $Channel) {
+# "Set up later" configs have no target yet. Any other config problem shouldn't stop an update either (the new
+# release may be what fixes it), so fall back to the raw file for the update.* settings.
+function Get-UpdaterConfig {
+    try { Get-VAConfig -AllowNoTargets }
+    catch {
+        Write-Warning "The config has problems ($($_.Exception.Message)); reading only its update settings."
+        Get-Content -Raw (Join-Path $PSScriptRoot 'config\config.json') | ConvertFrom-Json
+    }
+}
+$config = Get-UpdaterConfig
+if ($Channel -and "$(Get-VAProp $config 'update.channel' '')" -ne $Channel) {
     $path = Join-Path $PSScriptRoot 'config\config.json'
     $json = Get-Content -Raw $path | ConvertFrom-Json
     if (-not $json.PSObject.Properties['update']) { $json | Add-Member update ([pscustomobject]@{}) }
     $json.update | Add-Member channel $Channel -Force
     $json | ConvertTo-Json -Depth 20 | Set-Content $path -Encoding utf8NoBOM
     Write-Host "Update channel set to $Channel."
-    $config = Get-VAConfig
+    $config = Get-UpdaterConfig
 }
 $settings = Get-VAUpdateSettings $config
 

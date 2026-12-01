@@ -18,6 +18,7 @@ Related: [Targets](targets.md) · [Server health](server-health.md)
 | `discord.statusBadges` | `true` | A small coloured status badge as each report's thumbnail |
 | `discord.ansiColors` | `true` | Coloured tables on Discord desktop and web. Mobile shows them plain. |
 | `notifications.objectDetail` | `all` | `all` / `problems` / `none`: the per-object table on job reports |
+| `watch.enabled` | `true` | `false` turns off the watcher's checks (missed sessions, malware, repositories, analyzer, authorization, health). Digests still run on schedule, and job reports from the post-job hook are unaffected. |
 | `watch.intervalMinutes` | `5` | Re-run `Install-VeeamAware.ps1` after changing it |
 | `watch.repositories.warnPercentFree` / `criticalPercentFree` | `15` / `5` | % free; the installer's Repository space menu sets both |
 | `watch.repositories.exclude` | `[]` | Repository names, wildcards allowed |

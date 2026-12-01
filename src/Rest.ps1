@@ -148,8 +148,9 @@ function Get-VARestList {
         foreach ($d in $data) { $items.Add($d) }
         $total = Get-VAProp $page 'pagination.total' (Get-VAProp $page 'totalRecords')
         $skip += $data.Count
-        if ($data.Count -lt $PageSize -or $items.Count -ge $MaxItems) { break }
+        if ($data.Count -lt $PageSize) { break }
         if ($null -ne $total -and $skip -ge [int]$total) { break }
+        if ($items.Count -ge $MaxItems) { Write-VALog "List $Path truncated at $($items.Count) items (cap $MaxItems); there are more on the server." -Level Warning; break }
     }
     return $items.ToArray()   # unrolled so callers can pipe it; wrap in @() when a count is needed
 }

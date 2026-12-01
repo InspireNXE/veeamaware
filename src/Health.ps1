@@ -90,7 +90,10 @@ function Get-VAWatcherStaleEvent {
     if ($maint -and $maint -gt $Now) { return $null }
     # The watcher skips its VBR checks while Veeam upgrades, so it completes no runs then; not a fault.
     $settle = ConvertTo-VADate $h.quietUntil
-    if ($h.upgradeSince -or ($settle -and $settle -gt $Now)) { return $null }
+    # upgradeSince only counts while younger than upgrade.maxHours: a watcher that died mid-upgrade must still be reported.
+    $upSince = ConvertTo-VADate $h.upgradeSince
+    $upMax = [double](Get-VAProp $w 'health.upgrade.maxHours' 6)
+    if (($upSince -and ($Now - $upSince).TotalHours -lt $upMax) -or ($settle -and $settle -gt $Now)) { return $null }
     $prev = ConvertTo-VADate $h.staleAlertedAt
     if ($prev -and ($Now - $prev).TotalHours -lt 24) { return $null }
     $ago = Format-VADuration ($Now - $last)
@@ -127,9 +130,9 @@ function Get-VAServiceSnapshot {
     $found = @{}
     foreach ($svc in @(Get-Service -ErrorAction SilentlyContinue)) {
         $name = "$($svc.Name)"; $display = "$($svc.DisplayName)"
-        $isRequired = @($required | Where-Object { $name -like $_ }).Count -gt 0
-        $included = @($include | Where-Object { $name -like $_ -or $display -like $_ }).Count -gt 0
-        $excluded = @($exclude | Where-Object { $name -like $_ -or $display -like $_ }).Count -gt 0
+        $isRequired = @($required | Where-Object { $name -eq $_ -or $name -like $_ }).Count -gt 0
+        $included = @($include | Where-Object { $name -eq $_ -or $name -like $_ -or $display -eq $_ -or $display -like $_ }).Count -gt 0
+        $excluded = @($exclude | Where-Object { $name -eq $_ -or $name -like $_ -or $display -eq $_ -or $display -like $_ }).Count -gt 0
         $auto = "$($svc.StartType)" -like 'Automatic*'
         if (-not ($isRequired -or ($included -and $auto -and -not $excluded))) { continue }
         $found[$name] = $true
@@ -178,7 +181,7 @@ function Get-VAUpgradeSignals {
             if ($name -like 'Veeam.Updater*') { continue }
             $exe = "$($p.ExecutablePath)"
             $where = "$exe $($p.CommandLine)"
-            $byName = @($patterns | Where-Object { $name -like $_ }).Count -gt 0
+            $byName = @($patterns | Where-Object { $name -eq $_ -or $name -like $_ }).Count -gt 0
             $byInstaller = $name -match '^(msiexec|setup)$' -and $where -match 'veeam'
             $bySigner = $false
             if (-not ($byName -or $byInstaller) -and $exe -and
@@ -307,6 +310,12 @@ function Update-VAServiceHealth {
     $Health.serviceDownSince = $since
     $overdue = @($down | Where-Object { ($Now - (ConvertTo-VADate $since[$_.Name])).TotalMinutes -ge $Timing.FirstAlertAfter })
     $alerted = @($Health.servicesAlerted)
+    # An alerted service that left the snapshot (set to Manual/Disabled, uninstalled, excluded) did not recover: forget it quietly.
+    $present = @($Services | Where-Object { $_ } | ForEach-Object { "$($_.Name)" })
+    if (@($alerted | Where-Object { $present -notcontains $_ }).Count) {
+        $alerted = @($alerted | Where-Object { $present -contains $_ })
+        if (-not $alerted.Count) { $Health.servicesAlertedAt = $null; $Health.servicesReminders = 0; $Health.servicesUpSince = $null; $Health.servicesOutageSince = $null }
+    }
     $show = @($down | Where-Object { $alerted -contains $_.Name -or @($overdue | ForEach-Object Name) -contains $_.Name })
     $events = [System.Collections.Generic.List[object]]::new()
     if (-not $Quiet) {
@@ -385,8 +394,8 @@ function Update-VAStuckSessions {
     $stallMinutes = [double](Get-VAProp $Settings 'noProgressMinutes' 240)
     $running = @($Sessions | Where-Object { $_ -and "$($_.state)" -ne 'Stopped' -and -not (Get-VAProp $_ 'endTime') } | Where-Object {
             $t = "$($_.sessionType)"; $st = "$($_.state)"; $n = "$($_.name)"
-            -not (@($excludeTypes | Where-Object { $t -like $_ }).Count) -and -not (@($excludeStates | Where-Object { $st -like $_ }).Count) -and
-            -not (@($excludeJobs | Where-Object { $n -like $_ }).Count)
+            -not (@($excludeTypes | Where-Object { $t -eq $_ -or $t -like $_ }).Count) -and -not (@($excludeStates | Where-Object { $st -eq $_ -or $st -like $_ }).Count) -and
+            -not (@($excludeJobs | Where-Object { $n -eq $_ -or $n -like $_ }).Count)
         })
     $progress = [ordered]@{}
     $alerted = @($Health.stuckAlerted)
@@ -427,7 +436,8 @@ function Update-VAStuckSessions {
         $ruled = @(@(Get-VAProp $Settings 'jobs' @()) | Where-Object { $_ -and "$($s.name)" -like "$(Get-VAProp $_ 'job' '')" }).Count -gt 0
         $reason = $null
         if ($limit -gt 0 -and $elapsed.TotalHours -ge $(if ($ruled) { $limit } else { [Math]::Max($limit, $minHours) })) { $reason = 'long' }
-        if (-not $reason -and $stallMinutes -gt 0 -and $prev -and $stalled.TotalMinutes -ge $stallMinutes) { $reason = 'stalled' }
+        # An all-zero/empty signature means the session reports no progress at all (e.g. a job type without it), not that it stalled.
+        if (-not $reason -and $stallMinutes -gt 0 -and $prev -and $sig -match '[1-9]' -and $stalled.TotalMinutes -ge $stallMinutes) { $reason = 'stalled' }
         if ($reason) {
             $events.Add((New-VAStuckSessionEvent -Session $s -Reason $reason -Elapsed $elapsed -LimitHours $limit -Typical $typical -Stalled $stalled))
             $alerted += $id; $entry.ra = Get-VAIso $Now; $entry.rn = 0
@@ -521,7 +531,7 @@ function New-VAServiceAlertEvent {
             -Quotes @(if (-not $one) { [ordered]@{ text = $names -join ', ' } }) `
             -Facts @(if ($one) { New-VAFact 'Service' $Recovered[0] }) -Timestamp $Now
         return New-VAEvent -Kind health -Severity success -Status 'Recovered' -Title "$($names -join ', ') running again on $env:COMPUTERNAME" `
-            -Text "Running again: $($names -join ', ')." -Markdown "Running again on $env:COMPUTERNAME: $($names -join ', ')." `
+            -Text "Running again: $($names -join ', ')." -Markdown "Running again on $($env:COMPUTERNAME): $($names -join ', ')." `
             -Fingerprint (Get-VAFingerprint 'health' 'services') -Resolved -Report $report `
             -Details ([ordered]@{ check = 'services'; recovered = @($Recovered); outageSince = $OutageSince })
     }
@@ -568,10 +578,10 @@ function New-VAServiceAlertEvent {
         -Note $(if ($one) { 'Start it in services.msc. Jobs and restores that need it fail until it runs.' } else { 'Start them in services.msc. Jobs and restores that need them fail until they run.' }) `
         -Timestamp $Now
     $names = @($Down | ForEach-Object { "$($_.DisplayName)" }) -join ', '
-    $title = if ($Reminder) { "Still not running on $env:COMPUTERNAME (reminder $Reminder): $names" } else { "Not running on $env:COMPUTERNAME: $names" }
+    $title = if ($Reminder) { "Still not running on $env:COMPUTERNAME (reminder $Reminder): $names" } else { "Not running on $($env:COMPUTERNAME): $names" }
     New-VAEvent -Kind health -Severity critical -Status 'ServiceDown' -Title (Limit-VAText $title 250) `
         -Text "Not running: $names." `
-        -Markdown ("Veeam services not running on $env:COMPUTERNAME:`n`n" + (($Down | ForEach-Object { $t = & $sinceOf $_; $w = & $reasonOf $_
+        -Markdown ("Veeam services not running on $($env:COMPUTERNAME):`n`n" + (($Down | ForEach-Object { $t = & $sinceOf $_; $w = & $reasonOf $_
                         "- **$($_.DisplayName)** ($($_.Name)): $($_.Status)$(if ($t) { " since $($t.ToString('u'))" })$(if ($w) { " — $w" })" }) -join "`n")) `
         -Fingerprint (Get-VAFingerprint 'health' 'services') -Report $report -Mention Failure `
         -Details ([ordered]@{ check = 'services'; reminder = $Reminder; new = $newNames
@@ -588,7 +598,7 @@ function Get-VAServiceStopReason {
         $t = ConvertTo-VADate $Since
         $from = if ($t) { $t.AddMinutes(-15).LocalDateTime } else { (Get-Date).AddDays(-1) }
         $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7000, 7009, 7011, 7022, 7023, 7024, 7031, 7034, 7036; StartTime = $from } -MaxEvents 300 -ErrorAction Stop)
-        $mine = @($events | Where-Object { "$($_.Message)" -like "*$($Service.DisplayName)*" -or "$($_.Message)" -like "*$($Service.Name)*" })
+        $mine = @($events | Where-Object { $m = "$($_.Message)"; $m.Contains("$($Service.DisplayName)", [StringComparison]::OrdinalIgnoreCase) -or $m.Contains("$($Service.Name)", [StringComparison]::OrdinalIgnoreCase) })
         # A crash or failed start explains more than "entered the stopped state".
         $e = @($mine | Where-Object Id -ne 7036 | Select-Object -First 1) + @($mine | Select-Object -First 1) | Select-Object -First 1
         if (-not $e) { return $null }
@@ -650,7 +660,7 @@ function New-VAWatcherAlertEvent {
             if ($from) { New-VATimePart $from $style 'since ' }
             "$Failures runs in a row"
         ) `
-        -Quotes @(if ($LastError) { [ordered]@{ text = Limit-VAText $LastError 600 } }) `
+        -Quotes @(if ($LastError) { [ordered]@{ text = Limit-VAText ($LastError -replace '\s+', ' ') 600 } }) `
         -Facts @(New-VAFact 'Last good run' (New-VATimePart $LastGood 'R')) `
         -Note 'Until it runs, agent sessions, malware, repository, analyzer and health checks and digests wait. Details: logs\watch-*.log.' `
         -Timestamp $Now

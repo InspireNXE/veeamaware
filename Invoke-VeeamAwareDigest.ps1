@@ -155,7 +155,8 @@ try {
                 }
                 if ($updateNote) { $report['note'] = if ($report['note']) { "$($report['note'])`n$updateNote" } else { $updateNote } }
                 # Services down, watcher failing or maintenance on: one line each (nothing when all is well).
-                $healthNote = Get-VAHealthNote -State $state -IntervalMinutes $config.watch.intervalMinutes
+                # Not with the watcher's checks off: that state would only go stale ("Watcher last completed 9 days ago").
+                $healthNote = if ($config.watch.enabled) { Get-VAHealthNote -State $state -IntervalMinutes $config.watch.intervalMinutes } else { '🩺 Watcher checks are switched off (watch.enabled)' }
                 if ($healthNote) { $report['note'] = if ($report['note']) { "$healthNote`n$($report['note'])" } else { $healthNote } }
                 & $lap 'report build'
                 $all = @($agentSummaries | ForEach-Object Result) + @($shownOther | ForEach-Object { "$(Get-VAProp $_ 'result.result')" })

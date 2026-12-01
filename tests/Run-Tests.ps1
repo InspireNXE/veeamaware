@@ -122,7 +122,7 @@ It 'digest schedule: baseline, due, not due, weekly, outage cap' {
     Assert $r.Due 'last ran before today 08:00 -> due'; Assert-Eq $r.From $now.AddHours(-20)
     Assert (-not (Get-VADigestDue $daily $now.AddMinutes(-30) $now).Due) 'already ran after 08:00'
     $r = Get-VADigestDue $daily $now.AddDays(-5) $now
-    Assert-Eq ([int]($r.To - $r.From).TotalHours) 24                        # long outage capped to one period
+    Assert-Eq ([int]($r.To - $r.From).TotalHours) 48                        # long outage capped to two periods
     $weekly = @{ name = 'w'; schedule = @{ every = 'week'; day = "$($local.DayOfWeek)"; at = '08:00' } }
     Assert (Get-VADigestDue $weekly $now.AddDays(-3) $now).Due 'weekly digest due on its day after 08:00'
     $other = @{ name = 'w'; schedule = @{ every = 'week'; day = "$($local.AddDays(1).DayOfWeek)"; at = '08:00' } }
@@ -198,6 +198,25 @@ It 'routing rules add their own mentions' {
     $ok = New-VASessionEvent -Config $c -Summary (Get-VASessionSummary -Session (New-MockSession -Name 'SQL-01' -Result 'Success') -TaskSessions @())
     Assert-Eq @($ok.mentionExtra).Count 0
 }
+It 'a target without a name or a type is reported, not thrown on' {
+    $p = Join-Path $tmp 'no-name.json'
+    '{"discord":{"webhookUrl":"https://discord.com/api/webhooks/1/a-b"},"targets":[{"type":"teams","url":"https://x.example/a"}]}' | Set-Content $p
+    $c = Get-VAConfig -Path $p
+    Assert ([bool]@(@(Get-VAConfigWarnings) -match 'has no name')) "no 'has no name' warning: $(@(Get-VAConfigWarnings) -join '; ')"
+    $c2 = Merge-VAConfig (Get-VADefaultConfig) ('{"targets":[{"type":"teams","url":"https://x.example/a"}]}' | ConvertFrom-Json)
+    Assert (@(Get-VATargetIssues $c2 | Where-Object { $_.Message -like "*has no name*" }).Count -eq 1) 'issue for the nameless target'
+    # a name but no type, next to a legacy discord block
+    $c3 = Merge-VAConfig (Get-VADefaultConfig) ('{"discord":{"webhookUrl":"https://discord.com/api/webhooks/1/a-b"},"targets":[{"name":"typeless","url":"https://x.example/a"}]}' | ConvertFrom-Json)
+    Assert (@(Get-VATargets $c3).Count -ge 1) 'targets load'
+    Assert (@(Get-VATargetIssues $c3 | Where-Object { $_.Message -like "*typeless*no type*" }).Count -eq 1) 'issue for the typeless target'
+}
+It 'an empty secret is refused and nothing is written' {
+    $p = Join-Path $tmp 'empty-secret.json'
+    $threw = $false
+    try { Save-VASecret -Secret (New-Object System.Security.SecureString) -Path $p } catch { $threw = $true }
+    Assert $threw 'an empty secret was accepted'
+    Assert (-not (Test-Path $p)) 'a file was written'
+}
 
 Write-Host 'Credential + state'
 It 'round-trips the DPAPI credential' {
@@ -225,6 +244,49 @@ It 'claims are safe across concurrent processes' {
     }
     $results = @($jobs | Receive-Job -Wait -AutoRemoveJob)
     Assert-Eq (@($results | Where-Object { $_ -eq $true }).Count) 1
+}
+It 'records a digest run under the digest name, not the mutex name' {
+    Set-VAStatePath (Join-Path $tmp 'digest-mark.json')
+    $at = [datetimeoffset]::new(2026, 3, 2, 8, 0, 0, [timespan]::Zero)
+    Set-VADigestLastRun -Name 'daily' -At $at
+    $d = (Read-VAState).digests
+    Assert ([bool]$d['daily']) 'daily marker missing'
+    Assert-Eq (ConvertTo-VADate $d['daily']).UtcDateTime $at.UtcDateTime
+    Assert (-not $d.Contains('Global\VeeamAware-State')) 'marker landed under the mutex name'
+    Set-VAStatePath (Join-Path $tmp 'state.json')
+}
+It 'drops a stray mutex-named digest marker when reading state' {
+    $p = Join-Path $tmp 'digest-stray.json'
+    '{"digests":{"daily":"2026-03-02T08:00:00Z","Global\\VeeamAware-State":"2026-03-02T08:00:00Z"}}' | Set-Content $p
+    Set-VAStatePath $p
+    $d = (Read-VAState).digests
+    Assert ($d.Contains('daily')); Assert (-not $d.Contains('Global\VeeamAware-State')) 'stray key kept'
+    Set-VAStatePath (Join-Path $tmp 'state.json')
+}
+It 'a running session is reportable only with -AnyState, and odd objects do not throw' {
+    $run = [pscustomobject]@{ id = 's1'; jobId = [guid]::NewGuid().ToString(); state = 'Working'; sessionType = 'BackupJob' }
+    Assert (-not (Test-VAReportableSession $run)); Assert (Test-VAReportableSession $run -AnyState)
+    Assert (Test-VAReportableSession ([pscustomobject]@{ jobId = [guid]::NewGuid().ToString(); state = 'Stopped'; sessionType = 'BackupJob' }))
+    Assert (-not (Test-VAReportableSession ([pscustomobject]@{ jobId = [guid]::NewGuid().ToString(); state = 'Working'; sessionType = 'Infrastructure' }) -AnyState)) 'infrastructure session'
+    Assert (Test-VAReportableSession ([pscustomobject]@{ jobId = [guid]::NewGuid().ToString(); state = 'Stopped' })) 'missing sessionType'
+    Assert (-not (Test-VAReportableSession ([pscustomobject]@{ state = 'Stopped' }))) 'missing jobId'
+    Assert (-not (Test-VAReportableSession ([pscustomobject]@{ jobId = [guid]::NewGuid().ToString() }))) 'missing state'
+    Assert (-not (Test-VAReportableSession $null))
+}
+It 'job patterns with [ ] match the literal name, and wildcards still work' {
+    Assert (Test-VAJobMatch @{ jobs = @('SQL [Prod]') } 'SQL [Prod]' 'BackupJob')
+    Assert (-not (Test-VAJobMatch @{ jobs = @('SQL [Prod]') } 'SQL X' 'BackupJob'))
+    Assert (-not (Test-VAJobMatch @{ exclude = @('SQL [Prod]') } 'SQL [Prod]' 'BackupJob')) 'excluded literal name'
+    Assert (Test-VAJobMatch @{ jobs = @('SQL*') } 'SQL [Prod]' 'BackupJob')
+    Assert (Test-VAJobMatch @{ jobs = @('SQL [PQ]rod') } 'SQL Prod' 'BackupJob')
+}
+It 'a malware event without a detection time still builds' {
+    $e = New-VAMalwareAlertEvent ([pscustomobject]@{ id = 'm1'; type = 'EncryptedData'; machine = [pscustomobject]@{ displayName = 'fs-01' } })
+    Assert ($e.markdown -match 'Detected: —') 'detected line'
+    Assert-Eq $e.details.eventId 'm1'
+}
+It 'exposes the remembered-ids cap to the watcher' {
+    Assert-Eq (Get-VAMaxRemembered) 2000
 }
 
 Write-Host 'Session report'
@@ -531,6 +593,31 @@ It 'Discord tables say how many lines were left out' {
     Assert ($f[2].value -match 'and \d+ more lines not shown') $f[2].value
     foreach ($x in $f) { Assert ($x.value.Length -le 1024) "field is $($x.value.Length) chars" }
 }
+It 'digest catch-up: 47h and 49h since the last run both cover two periods at most' {
+    $d = [pscustomobject]@{ name = 'daily'; schedule = [pscustomobject]@{ every = 'day'; at = '08:00' } }
+    $now = [datetimeoffset]::new(2026, 3, 10, 12, 0, 0, [timespan]::Zero)
+    $r = Get-VADigestDue -Digest $d -LastRun $now.AddHours(-47) -Now $now -TimeZone ([TimeZoneInfo]::Utc)
+    Assert $r.Due; Assert-Eq $r.From.UtcDateTime $now.AddHours(-47).UtcDateTime
+    $r = Get-VADigestDue -Digest $d -LastRun $now.AddHours(-49) -Now $now -TimeZone ([TimeZoneInfo]::Utc)
+    Assert $r.Due; Assert-Eq $r.From.UtcDateTime $now.AddHours(-48).UtcDateTime
+    $r = Get-VADigestDue -Digest $d -LastRun $now.AddDays(-30) -Now $now -TimeZone ([TimeZoneInfo]::Utc)
+    Assert-Eq $r.From.UtcDateTime $now.AddHours(-48).UtcDateTime
+}
+It 'Get-VADueDigests: never run and stale ones are due, current and disabled ones are not' {
+    $local = [datetimeoffset]::new([datetime]::Today.AddHours(9), [System.TimeZoneInfo]::Local.GetUtcOffset([datetime]::Today.AddHours(9)))
+    $now = $local.ToUniversalTime()
+    $sched = @{ every = 'day'; at = '08:00' }
+    $c = @{ digests = @(
+            @{ name = 'fresh'; schedule = $sched }
+            @{ name = 'current'; schedule = $sched }
+            @{ name = 'stale'; schedule = $sched }
+            @{ name = 'off'; schedule = $sched; enabled = $false }
+        ) }
+    $state = @{ digests = @{ current = $now.AddMinutes(-30).ToString('o'); stale = $now.AddHours(-20).ToString('o'); off = $now.AddDays(-3).ToString('o') } }
+    $names = @(Get-VADueDigests -Config $c -State $state -Now $now | ForEach-Object { "$($_.name)" })
+    Assert-Eq ($names -join ',') 'fresh,stale'
+    Assert-Eq @(Get-VADueDigests -Config @{ digests = @() } -State $state -Now $now).Count 0
+}
 
 Write-Host 'REST client'
 It 'follows pagination' {
@@ -605,13 +692,20 @@ It 'explains a clash with the top-level Discord name' {
     Assert (@(Test-VAConfig $mc | Where-Object { $_ -like '*give the other Discord target its own name*' }).Count -eq 1) 'no clash message'
 }
 
+# A session summary with job history, as Add-VASessionContext leaves it. -Prior is the earlier results, newest first; -Unknown = lookup failed.
+function New-HistSummary([string]$Result, [string[]]$Prior = @(), [switch]$Unknown) {
+    $s = Get-VASessionSummary -Session (New-MockSession -Name 'Prod VMs' -Result $Result) -TaskSessions @(New-MockTask 'sql-01')
+    $hist = if ($Unknown) { $null } else { @($Prior | ForEach-Object { [pscustomobject]@{ id = [guid]::NewGuid().ToString(); result = $_; endTime = [datetimeoffset]::UtcNow.ToString('o') } }) }
+    Add-VAHistoryContext -Summary $s -History $hist | Out-Null
+    $s
+}
 It 'targets filter by severity, resolution and deferral; digests bypass minSeverity' {
     $t = @{}; foreach ($x in (Get-VATargets $tc)) { $t[$x.name] = $x }
     Assert (Test-VATargetWants $tc $t.discord $failEvt) 'discord wants failure'
     Assert (Test-VATargetWants $tc $t.discord $okEvt) 'discord wants success'
     Assert (Test-VATargetWants $tc $t.hook $okEvt) 'webhook gets resolutions'
-    $warnOnly = New-VASessionEvent -Config $tc -Summary (Get-VASessionSummary -Session (New-MockSession -Name 'X' -Result 'Success'))
-    $warnOnly.resolved = $false
+    $warnOnly = New-VASessionEvent -Config $tc -Summary (New-HistSummary 'Success' 'Success', 'Success')
+    Assert (-not $warnOnly.resolved) 'a routine success after a success is not a resolution'
     Assert (-not (Test-VATargetWants $tc $t.hook $warnOnly)) 'webhook minSeverity=warning drops plain successes'
     $deferred = New-VASessionEvent -Config $tc -Summary $okSummary -Deferred
     Assert (-not (Test-VATargetWants $tc $t.discord $deferred)) 'discord skips digest-only sessions'
@@ -670,6 +764,55 @@ It 'state migrates the pre-release digest marker' {
     Assert-Eq $s.digests['daily'] '2026-11-05T15:00:00Z'
     Assert (-not $s.Contains('lastDigestUtc')) 'old marker kept'
     Set-VAStatePath (Join-Path $tmp 'targets-state.json')
+}
+$critCfg = New-MockConfig
+$critCfg.targets = @([pscustomobject]@{ type = 'webhook'; name = 'crit'; url = 'https://hooks.example.com/veeam'; minSeverity = 'critical'; signingSecretFile = $sigPath })
+$crit = Get-VATargets $critCfg | Where-Object name -eq 'crit'
+It 'a critical-only target drops a routine success that follows a success' {
+    $e = New-VASessionEvent -Config $critCfg -Summary (New-HistSummary 'Success' 'Success', 'Failed')
+    Assert (-not $e.resolved) 'resolved'
+    Assert (-not (Test-VATargetWants $critCfg $crit $e)) 'critical-only target received a routine success'
+    Assert (Test-VATargetWants $critCfg $crit (New-VASessionEvent -Config $critCfg -Summary (New-HistSummary 'Failed' 'Success'))) 'failure dropped'
+}
+It 'a critical-only target gets a success that follows a failed or warning run, or unknown history' {
+    foreach ($case in @(@('Failed'), @('Warning'))) {
+        $e = New-VASessionEvent -Config $critCfg -Summary (New-HistSummary 'Success' $case)
+        Assert ($e.resolved -and (Test-VATargetWants $critCfg $crit $e)) "success after $($case[0]) not delivered"
+    }
+    $e = New-VASessionEvent -Config $critCfg -Summary (New-HistSummary 'Success' -Unknown)
+    Assert ($e.resolved -and (Test-VATargetWants $critCfg $crit $e)) 'unknown history not delivered'
+    $crit.includeResolved = $false
+    Assert (-not (Test-VATargetWants $critCfg $crit (New-VASessionEvent -Config $critCfg -Summary (New-HistSummary 'Success' 'Failed')))) 'includeResolved=false ignored'
+}
+It 'a plugin whose Wants hook throws does not stop delivery to the other targets' {
+    & (Get-Module VeeamAware) {
+        $script:wantsSent = [System.Collections.Generic.List[string]]::new()
+        Register-VATargetType -Type 'wantsboom' -Send { param($Target, $Event, $Context) $script:wantsSent.Add("$($Target.name)") } -Wants { param($Target, $Event) throw 'wants blew up' }
+        Register-VATargetType -Type 'wantsok' -Send { param($Target, $Event, $Context) $script:wantsSent.Add("$($Target.name)") }
+    }
+    $wc = New-MockConfig
+    $wc.targets = @([pscustomobject]@{ type = 'wantsboom'; name = 'bad' }, [pscustomobject]@{ type = 'wantsok'; name = 'good' })
+    $bad = Get-VATargets $wc | Where-Object name -eq 'bad'
+    Assert (-not (Test-VATargetWants $wc $bad $failEvt)) 'a throwing Wants hook should mean "not wanted"'
+    Send-VAEvent -Config $wc -Event $failEvt | Out-Null
+    $sent = @(& (Get-Module VeeamAware) { $script:wantsSent })
+    Assert-Eq ($sent -join ',') 'good'
+}
+It 'a log title with an unbalanced [ does not break the failure card' {
+    $log = @(
+        [pscustomobject]@{ id = 1; status = 'Succeeded'; title = 'Agent [srv requires upgrade' }
+        [pscustomobject]@{ id = 2; status = 'Failed'; title = 'Job finished with error' }
+    )
+    $task = [pscustomobject]@{ id = 't1'; name = 'srv'; state = 'Stopped'; result = [pscustomobject]@{ result = 'Failed'; message = 'Task failed. Error: Failed to connect.' } }
+    $f = Get-VASessionSummary -Session (New-MockSession -Name 'WS' -Type 'AgentBackup' -Result 'Failed') -TaskSessions @($task) -Log $log
+    Assert-Eq @($f.Hints).Count 1
+    $r = New-VASessionReport -Config $config -Summary $f
+    Assert (@($r.quotes | Where-Object { $_['text'] -like '*requires upgrade*' }).Count -eq 1) 'hint not quoted'
+}
+It 'a ``` in an object name does not break out of the Discord code block' {
+    $b = Format-VACodeBlock @('vm```x  ok', 'plain') $false
+    Assert-Eq ([regex]::Matches($b, '```').Count) 2
+    Assert ($b.Contains('vm`' + [char]0x200B + '`')) 'the name was not kept readable'
 }
 
 Import-Module (Join-Path $root 'src\VeeamAware.psm1') -Force
@@ -963,6 +1106,70 @@ It 'menu summary shows the current settings' {
     Set-VASetupValue $j 'watch.health.enabled' $false
     Assert-Eq (Get-VASetupSummary $j).health.Value 'off'
     Assert-Eq (Format-VAMinutes 120) '2 h'; Assert-Eq (Format-VAMinutes 1440) '1 d'; Assert-Eq (Format-VAMinutes 45) '45 min'
+}
+It 'agent mode is set when config.json has no routing rules of its own' {
+    $j = '{"discord":{"webhookUrl":"https://discord.com/api/webhooks/1/a"}}' | ConvertFrom-Json
+    Set-VASetupAgentMode $j 'all'
+    Assert-Eq (Get-VASetupAgentMode $j) 'all'
+}
+It 'a digest with one target keeps targets as a list' {
+    $j = & $exampleJson; $j.discord.webhookUrl = ''
+    Add-VASetupTarget -Json $j -Type discord -Name ops -Url 'https://discord.com/api/webhooks/1/aaa' | Out-Null
+    Add-VASetupTarget -Json $j -Type teams -Url 'https://prod.logic.azure.com/workflows/x' | Out-Null
+    $d = Get-VASetupDigest $j
+    Set-VASetupDigestTargets -Digest $d -Names @('ops') -All @('ops', 'teams')
+    Assert (($j | ConvertTo-Json -Depth 20 -Compress) -match '"targets":\["ops"\]') 'a single digest target was written as a string'
+    Set-VASetupDigestTargets -Digest $d -Names @('ops', 'teams') -All @('ops', 'teams', 'x')
+    Remove-VASetupTarget -Json $j -Name ops
+    Assert (($j | ConvertTo-Json -Depth 20 -Compress) -match '"targets":\["teams"\]') 'the target left after a removal was written as a string'
+}
+It 'a nameless target in config.json does not break the installer helpers' {
+    $j = '{"targets":[{"type":"teams","url":"https://x.example/a"}]}' | ConvertFrom-Json
+    Assert-Eq @(Get-VASetupTargets $j).Count 1
+    Assert-Eq (Add-VASetupTarget -Json $j -Type teams -Name ops -Url 'https://x.example/b') 'ops'
+    Remove-VASetupTarget -Json $j -Name ops
+}
+$secretRoot = Join-Path $tmp 'secretroot'
+function New-SecretRoot {
+    Remove-Item $secretRoot -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory (Join-Path $secretRoot 'secrets'), (Join-Path $secretRoot 'config') -Force | Out-Null
+    foreach ($f in 'secrets\a-token.json', 'secrets\a-hmac.json', 'secrets\shared.json', 'config\config.json') { Set-Content (Join-Path $secretRoot $f) 'x' }
+    '{"targets":[{"type":"webhook","name":"a","url":"https://x.example/a","tokenFile":"secrets\\a-token.json","signingSecretFile":"secrets\\a-hmac.json"},{"type":"webhook","name":"b","url":"https://x.example/b","tokenFile":"secrets\\shared.json"}]}' | ConvertFrom-Json
+}
+It 'removing a target deletes the secret files only it used' {
+    $j = New-SecretRoot
+    Assert-Eq ((Get-VASetupSecretFiles $j -Name a) -join '|') 'secrets\a-token.json|secrets\a-hmac.json'
+    Assert-Eq @(Get-VASetupSecretFiles $j).Count 4   # a's two, b's one, the REST credential
+    $cand = @(Get-VASetupSecretFiles $j -Name a)
+    Remove-VASetupTarget -Json $j -Name a
+    $gone = @(Remove-VASetupOrphanSecrets -Json $j -Candidates $cand -Root $secretRoot)
+    Assert-Eq $gone.Count 2
+    Assert (-not (Test-Path (Join-Path $secretRoot 'secrets\a-token.json'))) 'a-token.json should be gone'
+    Assert (-not (Test-Path (Join-Path $secretRoot 'secrets\a-hmac.json'))) 'a-hmac.json should be gone'
+}
+It 'a secret file another target still uses is kept' {
+    $j = New-SecretRoot
+    $j.targets[0] | Add-Member tokenFile 'secrets\shared.json' -Force
+    $cand = @(Get-VASetupSecretFiles $j -Name a)
+    Remove-VASetupTarget -Json $j -Name a
+    $gone = @(Remove-VASetupOrphanSecrets -Json $j -Candidates $cand -Root $secretRoot)
+    Assert (Test-Path (Join-Path $secretRoot 'secrets\shared.json')) 'shared.json is still used by b'
+    Assert-Eq $gone.Count 1   # only a-hmac.json
+}
+It 'a candidate outside secrets\ is never deleted' {
+    $j = New-SecretRoot
+    $gone = @(Remove-VASetupOrphanSecrets -Json $j -Candidates @('secrets\..\config\config.json', 'config\config.json', (Join-Path $secretRoot 'config\config.json')) -Root $secretRoot)
+    Assert-Eq $gone.Count 0
+    Assert (Test-Path (Join-Path $secretRoot 'config\config.json')) 'config.json was deleted'
+}
+It 'a target removed and added again with the same file keeps the file' {
+    $j = New-SecretRoot
+    $cand = @(Get-VASetupSecretFiles $j -Name a)
+    Remove-VASetupTarget -Json $j -Name a
+    $j.targets += [pscustomobject]@{ type = 'webhook'; name = 'a'; url = 'https://x.example/a'; tokenFile = 'secrets\A-token.json' }   # case differs
+    $gone = @(Remove-VASetupOrphanSecrets -Json $j -Candidates $cand -Root $secretRoot)
+    Assert-Eq $gone.Count 1   # a-hmac.json is no longer referenced
+    Assert (Test-Path (Join-Path $secretRoot 'secrets\a-token.json')) 'a-token.json was deleted'
 }
 
 Write-Host 'Health'
@@ -1459,6 +1666,59 @@ It 'config defaults include the health block' {
     Assert-Eq $c.watch.health.watcher.failureAlertAfter 3
 }
 
+It 'the "watcher not running" alert ignores an upgrade that has lasted longer than upgrade.maxHours' {
+    $c = New-MockConfig
+    $st = [ordered]@{ lastWatchUtc = $t0.AddDays(-10).ToString('o'); health = New-VAHealthState }
+    $st.health.upgradeSince = $t0.AddDays(-10).ToString('o')
+    $e = Get-VAWatcherStaleEvent -Config $c -State $st -Now $t0
+    Assert ($e -and $e.details.check -eq 'watcherStale') 'a watcher dead since mid-upgrade was not reported'
+    $st.health.upgradeSince = $t0.AddMinutes(-10).ToString('o')
+    Assert ($null -eq (Get-VAWatcherStaleEvent -Config $c -State $st -Now $t0)) 'a fresh upgrade should still pause the alert'
+}
+It 'stuck sessions: an all-zero progress signature is not a stall' {
+    $zero = { param($now) [pscustomobject]@{ id = 'z'; jobId = 'job-z'; name = 'Job z'; sessionType = 'BackupJob'; state = 'Working'; endTime = $null
+            creationTime = $now.AddMinutes(-30).ToString('o'); progress = [pscustomobject]@{ progressPercent = 0; processedSize = 0; transferredSize = 0 } } }
+    $h = New-VAHealthState
+    Assert-Eq (Update-VAStuckSessions $stuckCfg @(& $zero $t0) $h $t0).Events.Count 0
+    $later = $t0.AddMinutes(241)
+    $s = & $zero $t0; $s.creationTime = $later.AddMinutes(-30).ToString('o')
+    Assert-Eq (Update-VAStuckSessions $stuckCfg @($s) $h $later).Events.Count 0
+}
+It 'watcher alert keeps a multi-line error inside the quote' {
+    $e = New-VAWatcherAlertEvent -Failures 3 -Since $t0.AddMinutes(-15) -LastError "Cannot connect`r`n  at line 1`n`nTry later" -Now $t0
+    Assert-Eq $e.report.quotes[0].text 'Cannot connect at line 1 Try later'
+}
+It 'service alert text names the computer after "on"' {
+    $h = New-VAHealthState
+    Update-VAServiceHealth $svcCfg @(New-Svc 'VeeamBackupSvc' 'Stopped') $h $t0 | Out-Null
+    $e = (Update-VAServiceHealth $svcCfg @(New-Svc 'VeeamBackupSvc' 'Stopped') $h $t0.AddMinutes(16)).Events[0]
+    Assert ($e.markdown -match "not running on $([regex]::Escape($env:COMPUTERNAME)):") $e.markdown
+    $r = (Update-VAServiceHealth $svcCfg @(New-Svc 'VeeamBackupSvc' 'Running') $h $t0.AddMinutes(26)).Events
+    Assert ($r.Count -eq 1 -and $r[0].markdown -match "Running again on $([regex]::Escape($env:COMPUTERNAME)):") "$($r.markdown)"
+}
+It 'an alerted service that leaves the snapshot is dropped without a "running again" card' {
+    $h = New-VAHealthState
+    $other = New-Svc 'VeeamBrokerSvc' 'Running'
+    Update-VAServiceHealth $svcCfg @((New-Svc 'VeeamBackupSvc' 'Stopped'), $other) $h $t0 | Out-Null
+    Assert-Eq (Update-VAServiceHealth $svcCfg @((New-Svc 'VeeamBackupSvc' 'Stopped'), $other) $h $t0.AddMinutes(16)).Events.Count 1
+    Assert-Eq (@($h.servicesAlerted) -join ',') 'VeeamBackupSvc'
+    foreach ($m in 26, 40, 60) { Assert-Eq (Update-VAServiceHealth $svcCfg @($other) $h $t0.AddMinutes($m)).Events.Count 0 }
+    Assert-Eq @($h.servicesAlerted).Count 0
+    Assert ($null -eq $h.servicesAlertedAt) 'reminder clock kept'
+}
+It 'a required service reported Missing stays alerted' {
+    $h = New-VAHealthState
+    $miss = [pscustomobject]@{ Name = 'VeeamBackupSvc'; DisplayName = 'VeeamBackupSvc'; Status = 'Missing'; StartType = '' }
+    Update-VAServiceHealth $svcCfg @($miss) $h $t0 | Out-Null
+    Assert-Eq (Update-VAServiceHealth $svcCfg @($miss) $h $t0.AddMinutes(16)).Events.Count 1
+    Assert-Eq (Update-VAServiceHealth $svcCfg @($miss) $h $t0.AddMinutes(30)).Events.Count 0
+    Assert-Eq (@($h.servicesAlerted) -join ',') 'VeeamBackupSvc'
+}
+It 'service include/exclude names with brackets match literally' {
+    $r = (Get-VAServiceSnapshot ([ordered]@{ include = @('Veeam[x]*'); exclude = @(); required = @('NoSuchSvc[1]') }))
+    Assert-Eq (@($r | Where-Object Status -eq 'Missing' | ForEach-Object Name) -join ',') 'NoSuchSvc[1]'
+}
+
 Write-Host 'Updates'
 It 'orders versions, pre-releases before their release' {
     Assert-Eq (Compare-VAVersion 'v0.3.0' '0.2.9') 1
@@ -1483,6 +1743,27 @@ It 'update check never throws and reports a missing repository' {
     $c = New-MockConfig; $c.update.repository = 'not a repo'
     $u = Get-VAUpdateInfo -Config $c -Force
     Assert (-not $u.Available); Assert ("$($u.Error)" -match 'repository')
+}
+It 'install.ps1 accepts a package only when it matches its SHA256 file' {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'install.ps1'), [ref]$null, [ref]$null)
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-PackageHash' }, $true)
+    Assert ($null -ne $fn) 'Test-PackageHash not found in install.ps1'
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $pkg = Join-Path $tmp 'pkg.zip'; $sum = Join-Path $tmp 'pkg.zip.sha256'
+    Set-Content $pkg 'package bytes'
+    $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $pkg).Hash
+    Set-Content $sum "$($h.ToLower())  pkg.zip"
+    Assert (Test-PackageHash $pkg $sum) 'matching hash rejected'
+    Set-Content $sum $h
+    Assert (Test-PackageHash $pkg $sum) 'uppercase hash rejected'
+    Set-Content $sum ('0' * 64 + '  pkg.zip')
+    Assert (-not (Test-PackageHash $pkg $sum)) 'wrong hash accepted'
+    Set-Content $sum ''
+    Assert (-not (Test-PackageHash $pkg $sum)) 'empty sum file accepted'
+    Set-Content $sum 'not a checksum'
+    Assert (-not (Test-PackageHash $pkg $sum)) 'garbage sum file accepted'
+    Set-Content $sum $h.Substring(0, 63)
+    Assert (-not (Test-PackageHash $pkg $sum)) 'short hash accepted'
 }
 
 Import-Module (Join-Path $root 'src\VeeamAware.psm1') -Force

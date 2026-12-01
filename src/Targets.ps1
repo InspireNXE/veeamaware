@@ -79,6 +79,9 @@ function Get-VATargets {
     foreach ($t in @(Get-VAProp $Config 'targets' @())) {
         if (-not $t) { continue }
         $h = if ($t -is [System.Collections.IDictionary]) { $t } else { ConvertTo-VAHashtable $t }
+        # A target missing "name" or "type" is reported by Get-VATargetIssues; until then everything that reads
+        # $t.name / $t.type (routing, digests) must not throw under StrictMode.
+        foreach ($k in 'name', 'type') { if (-not $h.Contains($k)) { $h[$k] = '' } }
         if (-not $IncludeDisabled -and $h.Contains('enabled') -and -not $h.enabled) { continue }
         $list.Add($h)
     }
@@ -87,7 +90,7 @@ function Get-VATargets {
     # it was moved there and the old block left behind, which would otherwise post everything twice.
     $legacy = Get-VAProp $Config 'discord'
     $same = {
-        param($t) $t.type -eq 'discord' -and "$(Get-VAProp $t 'webhookUrl')".TrimEnd('/') -eq "$(Get-VAProp $legacy 'webhookUrl')".TrimEnd('/') -and
+        param($t) (Get-VAProp $t 'type') -eq 'discord' -and "$(Get-VAProp $t 'webhookUrl')".TrimEnd('/') -eq "$(Get-VAProp $legacy 'webhookUrl')".TrimEnd('/') -and
         "$(Get-VAProp $t 'threadId')" -eq "$(Get-VAProp $legacy 'threadId')"
     }
     $legacyOn = $IncludeDisabled -or ($null -eq (Get-VAProp $legacy 'enabled')) -or [bool](Get-VAProp $legacy 'enabled')
@@ -129,8 +132,9 @@ function Get-VATargetIssues {
     $names = @{}
     $ctx = New-VATargetContext -Config $Config
     foreach ($t in $targets) {
-        $n = "$($t.name)"
-        if (-not $n) { & $add $t "A target of type '$($t.type)' has no name."; continue }
+        # Get-VAProp: a target missing "name" or "type" would otherwise throw under StrictMode.
+        $n = "$(Get-VAProp $t 'name')"; $typeName = "$(Get-VAProp $t 'type')"
+        if (-not $n) { & $add $t "A target of type '$typeName' has no name."; continue }
         if ($names.ContainsKey($n)) {
             & $add $t "Duplicate target name '$n'.$(if ($n -eq 'discord') { ' The top-level "discord" block is the target named "discord"; give the other Discord target its own name.' })"
             continue
@@ -138,10 +142,10 @@ function Get-VATargetIssues {
         $names[$n] = $true
         $bad = [System.Collections.Generic.List[string]]::new()
         if ("$(Get-VATargetOption $t 'minSeverity' 'info')" -notin 'info', 'success', 'warning', 'critical') { $bad.Add("Target '$n': minSeverity must be info, warning or critical.") }
-        $type = Get-VATargetType "$($t.type)"
+        $type = if ($typeName) { Get-VATargetType $typeName }   # Get-VATargetType '' would list every type
         if (-not $type) {
             $known = (Get-VATargetType | ForEach-Object Type) -join ', '
-            $bad.Add("Target '$n': unknown type '$($t.type)' (available: $known).")
+            $bad.Add("Target '$n': $(if ($typeName) { "unknown type '$typeName'" } else { 'no type set' }) (available: $known).")
         }
         elseif ($type.Validate) {
             try { foreach ($msg in @(& $type.Validate $t $ctx)) { if ($msg) { $bad.Add("Target '$n': $msg") } } }
@@ -163,7 +167,11 @@ function Test-VATargetWants {
     if ($kinds -notcontains '*' -and $kinds -notcontains $Event.kind) { return $false }
     $type = Get-VATargetType "$($Target.type)"
     if (-not $type) { return $false }
-    if ($type.Wants -and -not (& $type.Wants $Target $Event)) { return $false }
+    if ($type.Wants) {
+        # A plugin's hook must not take down delivery to every other target.
+        try { if (-not (& $type.Wants $Target $Event)) { return $false } }
+        catch { Write-VALog "Target '$($Target.name)': its Wants hook failed, skipping this event: $($_.Exception.Message)" -Level Warning; return $false }
+    }
     if ($Event.kind -in 'digest', 'test') { return $true }   # the digest's own "targets" list already chose this target
     if ($Event.deferred -and -not (Get-VATargetOption $Target 'includeDeferred' $false)) { return $false }
     if ($Event.resolved) { return [bool](Get-VATargetOption $Target 'includeResolved' $true) }

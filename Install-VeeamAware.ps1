@@ -43,6 +43,15 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 Import-Module (Join-Path $root 'src\VeeamAware.psm1') -Force
+# SYSTEM + Administrators only, before anything is written: config holds webhook URLs, secrets hold tokens and
+# the REST credential, and plugins run as SYSTEM, so nobody else may add code there. Doing this first means
+# the wizard's files are never readable by Users, even if the installer is aborted part-way.
+foreach ($dir in 'config', 'secrets', 'state', 'logs', 'plugins') {
+    $path = Join-Path $root $dir
+    if (-not (Test-Path $path)) { New-Item -ItemType Directory $path | Out-Null }
+    & icacls.exe $path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    if ($LASTEXITCODE) { Write-VAWarn "icacls failed on $path (exit $LASTEXITCODE)" }
+}
 $configPath = Join-Path $root 'config\config.json'
 $version = Get-VAVersion
 Write-Host ''
@@ -59,6 +68,7 @@ $json = Get-Content -Raw $configPath | ConvertFrom-Json
 $jsonBefore = $json | ConvertTo-Json -Depth 20
 $changed = $false
 $targetsChanged = $false
+$removedSecrets = @()   # secret files of targets removed in the menu; deleted once the config is saved
 $interactive = -not ($NoPrompt -or $Update) -and [Environment]::UserInteractive
 
 # The example's placeholder Discord URL would otherwise count as a (broken) target.
@@ -216,6 +226,7 @@ function Edit-Targets {
             Edit-Mentions $pick; continue
         }
         $n = Read-Choice 'Remove which number' @(1..$list.Count | ForEach-Object { "$_" }) ''
+        $script:removedSecrets += @(Get-VASetupSecretFiles $json -Name $list[[int]$n - 1].Name)
         Remove-VASetupTarget -Json $json -Name $list[[int]$n - 1].Name
         Write-VADone "Removed '$($list[[int]$n - 1].Name)'."
     }
@@ -368,7 +379,7 @@ function Edit-Hooks {
         elseif ($c -eq 'o') { & $reg -Apply -Overwrite }
         elseif ($c -eq 'r') { & $reg -Remove -Apply }
     }
-    catch { Write-VAWarn "Could not read the VBR jobs: $($_.Exception.Message)" }
+    catch { Write-VAWarn "Post-job hook: $($_.Exception.Message)" }
 }
 
 if ($interactive) {
@@ -411,6 +422,9 @@ $jsonAfter = $json | ConvertTo-Json -Depth 20
 if ($changed -or $jsonAfter -ne $jsonBefore) {
     $jsonAfter | Set-Content $configPath -Encoding utf8NoBOM
     Write-VADone "Saved $configPath"
+    foreach ($f in @(Remove-VASetupOrphanSecrets -Json $json -Candidates $removedSecrets)) {
+        Write-VADone "Deleted $([IO.Path]::GetRelativePath($root, $f)); no target uses it any more."
+    }
 }
 else { Write-VAHint 'Settings unchanged.' }
 $config = Get-VAConfig -Path $configPath -AllowNoTargets
@@ -431,14 +445,6 @@ foreach ($item in @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.
 if ($LASTEXITCODE) { Write-VAWarn "icacls failed on $root (exit $LASTEXITCODE). Any user may be able to change VeeamAware's code." }
 foreach ($item in @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -notin 'config', 'secrets', 'state', 'logs', 'plugins', '.git' })) {
     & icacls.exe $item.FullName /reset /T /C /Q | Out-Null
-}
-foreach ($dir in 'config', 'secrets', 'state', 'logs', 'plugins') {
-    $path = Join-Path $root $dir
-    if (-not (Test-Path $path)) { New-Item -ItemType Directory $path | Out-Null }
-    # SYSTEM + Administrators only: config holds webhook URLs, secrets hold tokens and the REST credential,
-    # and plugins run as SYSTEM, so nobody else may add code there.
-    & icacls.exe $path /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-    if ($LASTEXITCODE) { Write-VAWarn "icacls failed on $path (exit $LASTEXITCODE)" }
 }
 
 # 3. REST credential (licensed editions only) ---------------------------------------------------------------
@@ -475,7 +481,9 @@ if (-not $SkipTasks) {
     Write-VAHint 'Setting up the scheduled task…'
     $pwsh = Join-Path $PSHOME 'pwsh.exe'
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -StartWhenAvailable
+    # A UPS can present itself as a battery; the watcher must still start and keep running on it.
+    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -StartWhenAvailable `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $action = New-ScheduledTaskAction -Execute $pwsh -WorkingDirectory $root `
         -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$(Join-Path $root 'Invoke-VeeamAwareWatch.ps1')`""
     $minutes = [Math]::Max(1, [int](Get-VAProp $config 'watch.intervalMinutes' 5))
@@ -500,6 +508,12 @@ if (-not $SkipTasks) {
     }
     # First pass records existing malware events and analyzer results as a baseline instead of posting them.
     if (-not $keepOff) { Start-ScheduledTask -TaskPath '\VeeamAware\' -TaskName 'VeeamAware Watch' -ErrorAction SilentlyContinue }
+}
+elseif ($env:VEEAMAWARE_WATCH_PAUSED -eq '1') {
+    # install.ps1 paused the watcher for the copy; with -SkipTasks nothing above turns it back on.
+    if (Get-ScheduledTask -TaskPath '\VeeamAware\' -TaskName 'VeeamAware Watch' -ErrorAction SilentlyContinue) {
+        Enable-ScheduledTask -TaskPath '\VeeamAware\' -TaskName 'VeeamAware Watch' | Out-Null
+    }
 }
 
 # 6. Jobs ---------------------------------------------------------------------------------------------------

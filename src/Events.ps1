@@ -139,10 +139,13 @@ function New-VASessionEvent {
     }
     $key = if ($s.JobId -and $s.JobId -ne '00000000-0000-0000-0000-000000000000') { $s.JobId } else { $s.Name }
     $mention = Get-VAMentionKind $s.Result
+    # A success only "resolves" something when it clears a problem; a routine green run after a green run is just info.
+    $recent = @(Get-VAProp $s 'Recent' @())
+    $clears = $severity -eq 'success' -and (-not [bool](Get-VAProp $s 'HistoryKnown' $false) -or ($recent.Count -gt 1 -and "$($recent[-2])" -notmatch '^Success'))
     $route = Get-VARoute -Config $Config -JobName "$($s.Name)" -SessionType "$($s.Type)" -Result "$($s.Result)"
     $extra = if ($mention -and $route.Mentions) { @(Get-VAProp $route.Mentions "on$mention" @()) | Where-Object { $_ } } else { @() }
     $evt = New-VAEvent -Kind session -Severity $severity -Status $s.Result -Title "$($s.Name): $($s.Result)" -Text $text -Markdown $md.ToString() `
-        -Fingerprint (Get-VAFingerprint 'job' $key) -Resolved:($severity -eq 'success') -Deferred:$Deferred -OccurredAt $s.End `
+        -Fingerprint (Get-VAFingerprint 'job' $key) -Resolved:$clears -Deferred:$Deferred -OccurredAt $s.End `
         -Details $details -Report (New-VASessionReport -Config $Config -Summary $s) -Mention $mention
     $evt.mentionExtra = @($extra)   # the routing rule's own mentions (Discord adds them to the target's)
     $evt
@@ -155,9 +158,10 @@ function New-VAMalwareAlertEvent {
     $type = Get-VAFriendlyType "$(Get-VAProp $e 'type' 'Unknown')"
     $detected = Get-VAProp $e 'detectionTimeUtc' (Get-VAProp $e 'detectionTime' (Get-VAProp $e 'creationTime'))
     $detail = "$(Get-VAProp $e 'details' '')"
+    $detectedAt = ConvertTo-VADate $detected
     $md = "VBR raised a **malware detection event** ($type) for **$machine** on $env:COMPUTERNAME.`n`n" +
     "- Severity: $(Get-VAProp $e 'severity' '—')`n- State: $(Get-VAProp $e 'state' '—')`n- Source: $(Get-VAProp $e 'source' (Get-VAProp $e 'engine' '—'))`n" +
-    "- Detected: $((ConvertTo-VADate $detected).ToString('u'))`n- Event ID: ``$(Get-VAProp $e 'id')```n`n$detail`n`n" +
+    "- Detected: $(if ($detectedAt) { $detectedAt.ToString('u') } else { '—' })`n- Event ID: ``$(Get-VAProp $e 'id')```n`n$detail`n`n" +
     'Review it under Inventory → Malware Detection before restoring from affected restore points.'
     New-VAEvent -Kind malware -Severity critical -Status 'Malware' -Title "Malware detection: $machine ($type)" `
         -Text "Malware detection event ($type) for $machine. $detail" -Markdown $md -Fingerprint (Get-VAFingerprint 'malware' $machine) `

@@ -25,6 +25,23 @@ jobs:
       - name: Offline test suite
         shell: pwsh
         run: pwsh -NoProfile -File ./tests/Run-Tests.ps1
+      - name: Build the release package
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $tag = $env:TAG
+          $zip = "VeeamAware-$tag.zip"
+          # install.ps1 downloads this zip and checks it against the .sha256 published next to it.
+          git archive --format=zip --prefix="VeeamAware-$tag/" -o $zip HEAD
+          if ($LASTEXITCODE) { throw "git archive failed ($LASTEXITCODE)" }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $PWD "$zip.sha256"), "$hash  $zip`n", [Text.UTF8Encoding]::new($false))
+          $check = Join-Path ([IO.Path]::GetTempPath()) "pkg-$tag"
+          Expand-Archive -LiteralPath $zip -DestinationPath $check
+          foreach ($f in 'Install-VeeamAware.ps1', 'install.ps1', 'src\VeeamAware.psm1', 'config\config.example.json', 'plugins\targets\README.md') {
+              if (-not (Test-Path -LiteralPath (Join-Path $check "VeeamAware-$tag\$f"))) { throw "Package is missing $f" }
+          }
       - name: Publish release
         shell: pwsh
         env:
@@ -34,4 +51,5 @@ jobs:
           $tag = $env:TAG
           $flags = @('--generate-notes', '--title', "VeeamAware $tag")
           if ($tag -match '-') { $flags += '--prerelease' }   # v0.4.0-preview.1 -> preview channel only
-          gh release create $tag @flags
+          # One command, so a failed upload can't leave a release without its package.
+          gh release create $tag @flags "VeeamAware-$tag.zip" "VeeamAware-$tag.zip.sha256"

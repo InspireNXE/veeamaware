@@ -146,6 +146,7 @@ foreach ($job in $manual) {
 
 $rows | Format-Table Job, Type, Status -AutoSize
 $manualRows = @($rows | Where-Object Status -like 'manual*')
+$failed = if ($Apply) { @($rows | Where-Object Status -like 'failed:*').Count } else { 0 }
 if ($Remove) {
     if ($manualRows) {
         Write-Host "These job types keep their script setting per job. If you added the VeeamAware hook to them, remove it under"
@@ -153,6 +154,9 @@ if ($Remove) {
         $manualRows | ForEach-Object { Write-Host "  $($_.Job) ($($_.Type))" }
     }
     if (-not $Apply) { Write-Host "`nNothing changed. Re-run with -Remove -Apply to detach the hook from the 'to remove' jobs." }
+    # Per-job failures are caught above so one bad job doesn't stop the rest; the caller (Uninstall-VeeamAware.ps1
+    # keeps the folder when this throws) still has to hear about them.
+    if ($failed) { throw "$failed job(s) could not be updated" }
     return
 }
 if ($manualRows) {
@@ -160,3 +164,4 @@ if ($manualRows) {
     $manualRows | ForEach-Object { Write-Host "  [$($_.Job)]`n    $($_.Command)" }
 }
 if (-not $Apply) { Write-Host "`nNothing changed. Re-run with -Apply to attach the hook to the 'pending' jobs." }
+if ($failed) { throw "$failed job(s) could not be updated" }

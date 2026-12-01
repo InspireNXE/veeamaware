@@ -29,26 +29,31 @@ $hooksFailed = $false
 
 # 1. Post-job hooks --------------------------------------------------------------------------------------
 if (-not $KeepHooks) {
-    Write-Host 'Removing the post-job hook from VBR jobs...'
-    try { & (Join-Path $root 'Register-VeeamAwareJob.ps1') -Remove -Apply }
+    # -WhatIf is a dry run: without -Apply, Register only lists what it would detach.
+    if ($WhatIfPreference) { Write-Host 'What if: the post-job hook would be removed from these VBR jobs:' }
+    else { Write-Host 'Removing the post-job hook from VBR jobs...' }
+    try { if ($WhatIfPreference) { & (Join-Path $root 'Register-VeeamAwareJob.ps1') -Remove } else { & (Join-Path $root 'Register-VeeamAwareJob.ps1') -Remove -Apply } }
     catch {
         $hooksFailed = $true
-        Write-Warning "Could not update the jobs ($($_.Exception.Message)). Remove the hook by hand: Job → Edit → Advanced → Scripts."
+        Write-Warning "Post-job hook: $($_.Exception.Message). Remove the hook by hand: Job → Edit → Advanced → Scripts."
     }
 }
 
 # 2. Scheduled tasks ---------------------------------------------------------------------------------------
 foreach ($task in @(Get-ScheduledTask -TaskPath '\VeeamAware\' -ErrorAction SilentlyContinue)) {
+    if ($WhatIfPreference) { Write-Host "What if: would remove scheduled task $($task.TaskPath)$($task.TaskName)"; continue }
     Stop-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -Confirm:$false
     Write-Host "Removed scheduled task $($task.TaskPath)$($task.TaskName)"
 }
-try {
-    $svc = New-Object -ComObject 'Schedule.Service'; $svc.Connect()
-    $svc.GetFolder('\').DeleteFolder('VeeamAware', 0)
-    Write-Host 'Removed the \VeeamAware\ task folder'
+if (-not $WhatIfPreference) {
+    try {
+        $svc = New-Object -ComObject 'Schedule.Service'; $svc.Connect()
+        $svc.GetFolder('\').DeleteFolder('VeeamAware', 0)
+        Write-Host 'Removed the \VeeamAware\ task folder'
+    }
+    catch { }   # not there, or not empty
 }
-catch { }   # not there, or not empty
 
 # 3. Files ---------------------------------------------------------------------------------------------------
 if ($RemoveFiles -and $hooksFailed -and -not $Force) {
@@ -84,4 +89,4 @@ elseif ($RemoveFiles) {
 else {
     Write-Host "Kept $root (config, secrets, state, logs). Delete it, or re-run with -RemoveFiles, to remove everything."
 }
-Write-Host 'VeeamAware is uninstalled.'
+if (-not $WhatIfPreference) { Write-Host 'VeeamAware is uninstalled.' }

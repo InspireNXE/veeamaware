@@ -28,6 +28,9 @@ param(
     [string[]]$InstallerArguments = @()
 )
 
+# The first release whose tag ships VeeamAware-<tag>.zip and .sha256 assets. From here up a missing checksum is fatal.
+$verifiedFrom = '0.1.8'
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow with the progress bar in 5.1
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -41,6 +44,11 @@ if (-not (Test-Path $pwsh)) {
     if ($cmd) { $pwsh = $cmd.Source } else { throw 'PowerShell 7 not found. VBR 13 installs it; is this the backup server?' }
 }
 $headers = @{ 'User-Agent' = 'VeeamAware-installer'; Accept = 'application/vnd.github+json' }
+
+# A trailing backslash or a space in -Path ('D:\Veeam Aware\') breaks the icacls/robocopy quoting in 5.1.
+# GetFullPath would resolve against the process directory in 5.1, so resolve against the session instead.
+$Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+if ($Path.Length -gt 3) { $Path = $Path.TrimEnd('\') }
 
 # Re-running the one-liner keeps the channel an existing install is on; -Channel changes it.
 $channelGiven = [bool]$Channel
@@ -72,11 +80,27 @@ function Compare-SemVer([string]$A, [string]$B) {
     }
     return 0
 }
+function Test-PackageHash([string]$File, [string]$SumFile) {
+    # The first 64-hex token of a "<sha256>  <name>" file, compared with the file's own hash.
+    $m = [regex]::Match("$(Get-Content -Raw -LiteralPath $SumFile)", '[0-9a-fA-F]{64}')
+    if (-not $m.Success) { return $false }
+    return ($m.Value -eq (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash)   # -eq ignores case
+}
+
+$pkgTag = $null; $pkgUrl = $null; $sumUrl = $null   # set below for releases; branch installs have no package
 
 # 1. Which version ------------------------------------------------------------------------------------------
 if ($Tag) {
-    if (Get-SemVer $Tag) { $zipUrl = "https://github.com/$Repository/archive/refs/tags/$Tag.zip"; $label = $Tag }
-    else { $zipUrl = "https://github.com/$Repository/archive/refs/heads/$Tag.zip"; $label = "branch $Tag" }
+    if (Get-SemVer $Tag) {
+        # Tags are vX.Y.Z; accept 0.1.3 as well.
+        if ($Tag -notmatch '^v') { $Tag = "v$Tag" }
+        $zipUrl = "https://github.com/$Repository/archive/refs/tags/$Tag.zip"; $label = $Tag   # the source archive: only for releases before checksums
+        $pkgTag = $Tag
+    }
+    else {
+        $zipUrl = "https://github.com/$Repository/archive/refs/heads/$Tag.zip"; $label = "branch $Tag"
+        Write-Warning "$Tag is a development branch, not a release: the download is not verified."
+    }
 }
 else {
     # No @() here: Windows PowerShell 5.1 returns the JSON array as one object, and @() would nest it.
@@ -90,6 +114,11 @@ else {
     if (-not $best) { throw "No $Channel release of $Repository yet. Use -Channel preview, or -Tag main for the development branch." }
     $zipUrl = "https://github.com/$Repository/archive/refs/tags/$($best.tag_name).zip"
     $label = "$($best.tag_name) ($Channel)"
+    $pkgTag = $best.tag_name
+}
+if ($pkgTag) {
+    $pkgUrl = "https://github.com/$Repository/releases/download/$pkgTag/VeeamAware-$pkgTag.zip"
+    $sumUrl = "$pkgUrl.sha256"
 }
 Write-Host "VeeamAware $label -> $Path"
 
@@ -98,13 +127,36 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ("veeamaware-" + [guid]::NewGuid().
 New-Item -ItemType Directory -Path $work | Out-Null
 $watchTask = $null
 $copied = $false
+$srcCommitted = $false
+$srcSwapStarted = $false
+$changing = $false
 try {
     $zip = Join-Path $work 'release.zip'
-    Invoke-WebRequest -Uri $zipUrl -OutFile $zip -Headers @{ 'User-Agent' = 'VeeamAware-installer' } -UseBasicParsing
+    $dlHeaders = @{ 'User-Agent' = 'VeeamAware-installer' }
+    $sum = Join-Path $work 'release.zip.sha256'
+    $haveSum = $false
+    if ($sumUrl) {
+        try { Invoke-WebRequest -Uri $sumUrl -OutFile $sum -Headers $dlHeaders -UseBasicParsing; $haveSum = $true }
+        catch {
+            if (-not ($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404)) { throw }
+            # 0.1.8-0 sorts below every 0.1.8 pre-release, which ship the package too.
+            if ((Compare-SemVer $pkgTag "$verifiedFrom-0") -ge 0) {
+                throw "Release $pkgTag was not found, or it has no checksum asset; refusing to install an unverified package. Nothing was changed."
+            }
+            Write-Warning "Release $pkgTag predates verified packages; installing the unverified source archive."
+        }
+    }
+    if ($haveSum) {
+        Invoke-WebRequest -Uri $pkgUrl -OutFile $zip -Headers $dlHeaders -UseBasicParsing
+        if (-not (Test-PackageHash $zip $sum)) { throw "Checksum mismatch for VeeamAware-$pkgTag.zip; nothing was changed." }
+        Write-Host "Verified SHA256 $((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.Substring(0, 12).ToLower())..."
+    }
+    else { Invoke-WebRequest -Uri $zipUrl -OutFile $zip -Headers $dlHeaders -UseBasicParsing }
     Expand-Archive -Path $zip -DestinationPath (Join-Path $work 'x')
     $src = Get-ChildItem (Join-Path $work 'x') -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'Install-VeeamAware.ps1') } | Select-Object -First 1
-    if (-not $src) { throw "The download from $zipUrl doesn't look like a VeeamAware release." }
+    if (-not $src) { throw "The download from $(if ($haveSum) { $pkgUrl } else { $zipUrl }) doesn't look like a VeeamAware release." }
     $src = $src.FullName
+    $changing = $true   # from here the install folder and the watcher are touched
 
     # 3. Copy, keeping the user's files ---------------------------------------------------------------------
     # Pause the watcher so it doesn't load a half-copied module. A task someone switched off stays off: it is
@@ -129,10 +181,14 @@ try {
     foreach ($d in $srcNew, $srcOld) { if (Test-Path $d) { Remove-Item $d -Recurse -Force } }
     robocopy (Join-Path $src 'src') $srcNew /MIR @rc | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Copy of src failed (robocopy $LASTEXITCODE)" }
-    robocopy $src $Path /XF '.gitignore' '.gitattributes' @rc | Out-Null                          # top-level files
-    if ($LASTEXITCODE -ge 8) { throw "Copy failed (robocopy $LASTEXITCODE)" }
+    # src.old stays until the top-level scripts are copied too, so a failure below can put the old module back
+    # instead of leaving new top-level scripts running against it.
+    $srcSwapStarted = $true   # from here a src.old is this run's; before it, one found is a leftover and is not put back
     if (Test-Path (Join-Path $Path 'src')) { Rename-Item (Join-Path $Path 'src') 'src.old' }
     Rename-Item $srcNew 'src'
+    robocopy $src $Path /XF '.gitignore' '.gitattributes' @rc | Out-Null                          # top-level files
+    if ($LASTEXITCODE -ge 8) { throw "Copy failed (robocopy $LASTEXITCODE)" }
+    $srcCommitted = $true   # the new module and scripts are both in place; from here on nothing is rolled back
     Remove-Item $srcOld -Recurse -Force -ErrorAction SilentlyContinue
     foreach ($dir in 'assets', 'docs', 'tests', 'tools') {                                           # ours: mirror
         if (Test-Path (Join-Path $src $dir)) {
@@ -151,8 +207,14 @@ try {
     $copied = $true
 }
 catch {
-    if ((Test-Path (Join-Path $Path 'src.old')) -and -not (Test-Path (Join-Path $Path 'src'))) { Rename-Item (Join-Path $Path 'src.old') 'src' }
-    Write-Warning "The update stopped part-way. Run it again to finish; the watcher keeps running meanwhile."
+    # Until the top-level scripts are copied, swap the old module back so it stays together with the old scripts.
+    # The new src is renamed aside, not deleted: a half-failed delete would make the rename back throw here and
+    # hide the real error. The next run clears src.new at the top of step 3.
+    if ($srcSwapStarted -and -not $srcCommitted -and (Test-Path (Join-Path $Path 'src.old'))) {
+        if (Test-Path (Join-Path $Path 'src')) { Rename-Item (Join-Path $Path 'src') 'src.new' }
+        Rename-Item (Join-Path $Path 'src.old') 'src'
+    }
+    if ($changing) { Write-Warning "The update stopped part-way. Run it again to finish; the watcher keeps running meanwhile." }
     throw
 }
 finally {

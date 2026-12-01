@@ -33,7 +33,7 @@ function Get-VASetupTargets {
     foreach ($t in @(Get-VAProp $Json 'targets' @())) {
         if (-not $t -or -not (Get-VAProp $t 'enabled' $true)) { continue }
         $url = "$(Get-VAProp $t 'url' (Get-VAProp $t 'webhookUrl' ''))"
-        [pscustomobject]@{ Name = "$($t.name)"; Type = "$($t.type)"; Url = $url; MinSeverity = "$(Get-VAProp $t 'minSeverity' 'info')"; InBlock = $false }
+        [pscustomobject]@{ Name = "$(Get-VAProp $t 'name')"; Type = "$(Get-VAProp $t 'type')"; Url = $url; MinSeverity = "$(Get-VAProp $t 'minSeverity' 'info')"; InBlock = $false }
     }
 }
 
@@ -90,7 +90,7 @@ function Add-VASetupTarget {
     $entry.minSeverity = $MinSeverity
     foreach ($k in $Options.Keys) { $entry[$k] = $Options[$k] }
     # A disabled entry with this name (one of the shipped examples) is replaced rather than duplicated.
-    $list = @(@(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and "$($_.name)" -ne $Name })
+    $list = @(@(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and "$(Get-VAProp $_ 'name')" -ne $Name })
     $list += [pscustomobject]$entry
     $Json | Add-Member targets $list -Force
     return $Name
@@ -101,14 +101,39 @@ function Remove-VASetupTarget {
     $t = @(Get-VASetupTargets $Json | Where-Object Name -eq $Name)
     if (-not $t) { throw "No target named '$Name'." }
     if ($t[0].InBlock) { $Json.discord.webhookUrl = '' }
-    else { $Json | Add-Member targets @(@(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and "$($_.name)" -ne $Name }) -Force }
+    else { $Json | Add-Member targets @(@(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and "$(Get-VAProp $_ 'name')" -ne $Name }) -Force }
     # A digest that named it would fail validation; one left with no targets goes back to all of them.
     foreach ($d in @(Get-VAProp $Json 'digests' @() | Where-Object { $_ })) {
         $to = @(Get-VAProp $d 'targets' @('*'))
         if ($to -contains $Name) {
             $rest = @($to | Where-Object { $_ -ne $Name })
-            $d | Add-Member targets $(if ($rest) { $rest } else { @('*') }) -Force
+            $d | Add-Member -NotePropertyName targets -NotePropertyValue ([string[]]$(if ($rest) { $rest } else { @('*') })) -Force
         }
+    }
+}
+
+function Get-VASetupSecretFiles {
+    <# The secret files config.json points at, as written there: one target's (-Name), else every target's and the REST credential's. #>
+    param([Parameter(Mandatory)]$Json, [string]$Name)
+    $targets = @(Get-VAProp $Json 'targets' @() | Where-Object { $_ })
+    if ($Name) { $targets = @($targets | Where-Object { "$(Get-VAProp $_ 'name')" -eq $Name }) }
+    $files = @(foreach ($t in $targets) { foreach ($k in 'tokenFile', 'signingSecretFile') { "$(Get-VAProp $t $k '')" } })
+    if (-not $Name) { $files += "$(Get-VASetupValue $Json 'vbr.credentialFile' 'secrets\vbr-credential.json')" }
+    @($files | Where-Object { $_ })
+}
+
+function Remove-VASetupOrphanSecrets {
+    <# Deletes secret files a removed target used, once nothing in the final config uses them. Returns what it deleted. #>
+    param([Parameter(Mandatory)]$Json, [string[]]$Candidates = @(), [string]$Root = $script:VARoot)
+    $full = { param($p) [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $Root $p })) }
+    $secrets = (& $full 'secrets').TrimEnd('\') + '\'
+    $inUse = @(Get-VASetupSecretFiles $Json | ForEach-Object { & $full $_ })
+    foreach ($c in @($Candidates | Where-Object { $_ } | Select-Object -Unique)) {
+        $p = & $full $c
+        # Only files inside secrets\, never one the config still points at.
+        if (-not $p.StartsWith($secrets, [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $p -PathType Leaf) -or $inUse -contains $p) { continue }
+        try { Remove-Item -LiteralPath $p -Force -ErrorAction Stop; $p }
+        catch { Write-Warning "Could not delete $p`: $($_.Exception.Message)" }
     }
 }
 
@@ -123,7 +148,7 @@ function Get-VASetupMentions {
     <# A Discord target's mention list for one kind ("Failure", "Security"...). #>
     param([Parameter(Mandatory)]$Json, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string]$Kind)
     $t = if ($Name -eq 'discord' -and @(Get-VASetupTargets $Json | Where-Object { $_.Name -eq 'discord' -and $_.InBlock }).Count) { Get-VAProp $Json 'discord' }
-    else { @(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and "$($_.name)" -eq $Name } | Select-Object -First 1 }
+    else { @(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and "$(Get-VAProp $_ 'name')" -eq $Name } | Select-Object -First 1 }
     @(Get-VAProp $t "mentions.on$Kind" @() | Where-Object { $_ })
 }
 
@@ -133,7 +158,7 @@ function Set-VASetupMentions {
     $t = @(Get-VASetupTargets $Json | Where-Object Name -eq $Name)
     if (-not $t) { throw "No target named '$Name'." }
     if ($t[0].Type -ne 'discord') { throw "Mentions are Discord only; '$Name' is $($t[0].Type)." }
-    $o = if ($t[0].InBlock) { $Json.discord } else { @($Json.targets | Where-Object { $_ -and "$($_.name)" -eq $Name })[0] }
+    $o = if ($t[0].InBlock) { $Json.discord } else { @($Json.targets | Where-Object { $_ -and "$(Get-VAProp $_ 'name')" -eq $Name })[0] }
     if (-not (Get-VAProp $o 'mentions') -or $o.mentions -isnot [System.Management.Automation.PSCustomObject]) { $o | Add-Member mentions ([pscustomobject]@{}) -Force }
     foreach ($k in $Kinds) { $o.mentions | Add-Member "on$k" @($Mentions | Where-Object { $_ }) -Force }
 }
@@ -143,7 +168,7 @@ function Set-VASetupDigestTargets {
     param([Parameter(Mandatory)]$Digest, [string[]]$Names = @(), [string[]]$All = @())
     $pick = @($Names | Where-Object { $_ } | Select-Object -Unique)
     $value = if (-not $pick.Count -or ($All.Count -and -not @($All | Where-Object { $pick -notcontains $_ }).Count)) { @('*') } else { $pick }
-    $Digest | Add-Member targets $value -Force
+    $Digest | Add-Member -NotePropertyName targets -NotePropertyValue ([string[]]$value) -Force   # one name must stay a list, not unroll to a string
 }
 
 function ConvertFrom-VATargetSpec {
@@ -229,8 +254,10 @@ function Set-VASetupAgentMode {
         $r = [pscustomobject]@{ name = 'Veeam Agents'; match = [pscustomobject]@{ jobTypes = @('AgentBackup', 'AgentPolicy') } }
         $rules = @($r) + $rules
     }
-    foreach ($k in 'success', 'warning', 'failure') { $r | Add-Member -NotePropertyName $k -NotePropertyValue $m[$k] -Force }
-    $r | Add-Member -NotePropertyName name -NotePropertyValue "Veeam Agents: $($m.Label.ToLowerInvariant())" -Force
+    # A rule that comes from the defaults is a dictionary; Add-Member would hang note properties on it that never reach the file.
+    $set = { param($k, $v) if ($r -is [System.Collections.IDictionary]) { $r[$k] = $v } else { $r | Add-Member -NotePropertyName $k -NotePropertyValue $v -Force } }
+    foreach ($k in 'success', 'warning', 'failure') { & $set $k $m[$k] }
+    & $set 'name' "Veeam Agents: $($m.Label.ToLowerInvariant())"
     Set-VASetupValue $Json 'routing.rules' @($rules)
 }
 

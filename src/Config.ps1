@@ -285,6 +285,8 @@ function Get-VASecret {
 function Save-VACredential {
     param([Parameter(Mandatory)][pscredential]$Credential, [Parameter(Mandatory)][string]$Path)
     $plain = [System.Text.Encoding]::UTF8.GetBytes($Credential.GetNetworkCredential().Password)
+    # An empty value would save fine but never read back (ConvertTo-SecureString throws on an empty string).
+    if ($plain.Length -eq 0) { throw "The secret or password is empty, so nothing was saved to $Path." }
     try {
         $cipher = [System.Security.Cryptography.ProtectedData]::Protect($plain, $script:VAEntropy, 'LocalMachine')
     }
