@@ -234,9 +234,10 @@ try {
             $levels = @{}
             $rank = @{ ok = 0; warning = 1; critical = 2; offline = 3 }
             $seen = [System.Collections.Generic.List[object]]::new()
+            $stopSending = $false   # every target failed: no point trying the remaining repositories this run
             foreach ($r in @($repos | Where-Object { $_ })) {
                 $info = Get-VARepositoryInfo $r
-                if (@($w.repositories.exclude | Where-Object { $_ -and ($info.Name -eq $_ -or $info.Name -like $_) })) { continue }
+                if (@($w.repositories.exclude | Where-Object { Test-VANameMatch $info.Name $_ })) { continue }
                 $seen.Add($info)
                 Add-VARepositoryTrendInfo -Infos @($info) -State $state
                 $level = Get-VARepositoryLevel $info $w.repositories
@@ -247,8 +248,20 @@ try {
                 # offline -> low on space is neither worse nor recovered by rank, but it is news. (offline -> ok is "recovered".)
                 $backOnline = $prev -eq 'offline' -and $level -notin 'offline', 'ok'
                 if ($worse -or $recovered -or $backOnline) {
-                    Send-WatchEvent (New-VARepositoryAlertEvent -Info $info -Level $level -PreviousLevel $prev)
-                    Write-VALog "Repository $($info.Name): $prev -> $level ($($info.PercentFree)% free)"
+                    # repositoryLevels is replaced wholesale below, so a repo whose alert did not go out keeps its previous
+                    # level (it retries next run) and the loop carries on: stopping would reset the unvisited repos to 'ok'.
+                    if ($stopSending) { $levels[$info.Id] = $prev; continue }
+                    try {
+                        Send-WatchEvent (New-VARepositoryAlertEvent -Info $info -Level $level -PreviousLevel $prev)
+                        Write-VALog "Repository $($info.Name): $prev -> $level ($($info.PercentFree)% free)"
+                    }
+                    catch {
+                        $why = $_.Exception.Message
+                        $levels[$info.Id] = $prev
+                        $sendFailed = $true; if (-not $sendError) { $sendError = $why }
+                        Write-VALog "Repository $($info.Name) alert not sent, will retry next run: $why" -Level Error
+                        if ($why -like 'All targets failed*') { $stopSending = $true }
+                    }
                 }
             }
             if (-not $WhatIf) {
@@ -272,11 +285,18 @@ try {
                 $cleared = $violations.Count -eq 0 -and $known.Count -gt 0
                 # No earlier result on record (it wasn't readable on the first pass): report what's open, not "new".
                 $allOpen = -not "$($state.analyzerRunId)"
+                $analyzerSent = $true
                 if ($firstRun) { Write-VALog "First run: recording $($violations.Count) open analyzer finding(s) without sending" }
                 elseif ($newV.Count -or $cleared) {
-                    Send-WatchEvent (New-VAAnalyzerAlertEvent -NewViolations $newV -AllViolations $violations -LastRun $lastRun -AllOpen:$allOpen)
+                    try { Send-WatchEvent (New-VAAnalyzerAlertEvent -NewViolations $newV -AllViolations $violations -LastRun $lastRun -AllOpen:$allOpen) }
+                    catch {
+                        # Leave analyzerRunId/analyzerViolations alone so the next run retries; the checks below still run.
+                        $analyzerSent = $false
+                        $sendFailed = $true; if (-not $sendError) { $sendError = $_.Exception.Message }
+                        Write-VALog "Analyzer alert not sent, will retry next run: $($_.Exception.Message)" -Level Error
+                    }
                 }
-                if (-not $WhatIf) {
+                if ($analyzerSent -and -not $WhatIf) {
                     $ids = @($violations | ForEach-Object { & $key $_ })
                     Update-VAState { param($s) $s.analyzerRunId = $runId; $s.analyzerViolations = $ids } | Out-Null
                 }

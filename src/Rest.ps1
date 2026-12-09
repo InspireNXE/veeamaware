@@ -186,9 +186,19 @@ function Get-VARestLatestJobSession {
 
 function Get-VARestSessions {
     param([datetimeoffset]$EndedAfter)
-    $q = @{ orderColumn = 'CreationTime'; orderAsc = 'true' }
+    # Newest first: Get-VARestList stops at its item cap, and on a busy server the cap must cut the oldest
+    # sessions, not the newest. Reversed below so callers still get oldest-first.
+    $q = @{ orderColumn = 'CreationTime'; orderAsc = 'false' }
     if ($EndedAfter) { $q.endedAfterFilter = $EndedAfter }
-    Get-VARestList -Path '/api/v1/sessions' -Query $q
+    # A session that ends while pages are being read shifts the later pages, so one can come back twice and
+    # would be counted twice. Keep the first copy of each id.
+    $seen = [System.Collections.Generic.HashSet[string]]::new()
+    $items = @(Get-VARestList -Path '/api/v1/sessions' -Query $q | Where-Object {
+            $id = "$(Get-VAProp $_ 'id' '')"
+            -not $id -or $seen.Add($id)
+        })
+    [array]::Reverse($items)
+    return $items   # unrolled, like Get-VARestList
 }
 
 function Get-VARestJobHistory {

@@ -237,3 +237,20 @@ function Invoke-VAWithMutex {
         $mutex.Dispose()
     }
 }
+
+function Test-VANameMatch {
+    <#
+    Does a name match a configured pattern (plain name or wildcard)? -eq goes first so "Repo [old]" matches itself even
+    though [ ] is wildcard syntax. An invalid wildcard ("Veeam[x") matches nothing instead of throwing.
+    #>
+    param([AllowNull()][string]$Name, [AllowNull()][string]$Pattern)
+    if (-not $Pattern) { return $false }
+    if ("$Name" -eq $Pattern) { return $true }
+    try { return [bool]("$Name" -like $Pattern) } catch { return $false }
+}
+
+function Test-VAWildcardPattern {
+    <# $true when the pattern is a valid wildcard (-like would not throw on it). #>
+    param([AllowNull()][string]$Pattern)
+    try { $null = '' -like $Pattern; return $true } catch { return $false }
+}

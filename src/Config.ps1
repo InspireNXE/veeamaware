@@ -170,7 +170,7 @@ function Get-VAConfig {
     $warnings = @(@(Repair-VAConfigValues -Config $config -Default (Get-VADefaultConfig)) + @(Set-VAInvalidTargetsAside $config))
     $soft = @(Test-VADigestTargetNames $config)
     $errors = @(Test-VAConfig $config | Where-Object { $_ -notin $soft -and $_ -notin $warnings -and -not ($AllowNoTargets -and $_ -like 'No notification target configured*') })
-    $script:VAConfigWarnings = @($warnings + $soft | Where-Object { $_ })
+    $script:VAConfigWarnings = @($warnings + $soft + @(Test-VAConfigPatterns $config) | Where-Object { $_ })
     if ($errors) { throw ("Invalid configuration:`n - " + (@($script:VAConfigWarnings + $errors) -join "`n - ")) }
     $script:VAActiveConfig = $config   # display settings (badges, ANSI) for embed builders that take no -Config
     return $config
@@ -224,6 +224,64 @@ function Set-VAInvalidTargetsAside {
         }
         else { $t['enabled'] = $false }
         "$($issue.Message) This target is skipped until it is fixed."
+    }
+}
+
+function Test-VAConfigPatterns {
+    <#
+    One warning per wildcard pattern that isn't valid ("Veeam[x") and per Discord username Discord refuses. These are
+    warnings, not errors: a bad exclude matches nothing (excludes nothing) and a bad name falls back to the default,
+    while a config error would stop the watcher.
+    #>
+    param([Parameter(Mandatory)]$Config)
+    $check = {
+        param($Path, $Patterns, $Effect)
+        foreach ($p in @($Patterns | Where-Object { $_ })) {
+            if (-not (Test-VAWildcardPattern "$p")) { "${Path}: pattern '$p' is not a valid wildcard and matches nothing ($Effect)." }
+        }
+    }
+    $i = 0
+    foreach ($rule in @(Get-VAProp $Config 'routing.rules' @())) {
+        $i++
+        if (-not $rule) { continue }
+        $m = Get-VAProp $rule 'match'
+        & $check "routing.rules[$i].match.jobs" (Get-VAProp $m 'jobs') 'the rule never applies for it'
+        & $check "routing.rules[$i].match.jobTypes" (Get-VAProp $m 'jobTypes') 'the rule never applies for it'
+        & $check "routing.rules[$i].match.exclude" (Get-VAProp $m 'exclude') 'excludes nothing'
+    }
+    $i = 0
+    foreach ($d in @(Get-VAProp $Config 'digests' @())) {
+        $i++
+        if (-not $d) { continue }
+        & $check "digests[$i].jobs.include" (Get-VAProp $d 'jobs.include') 'includes nothing'
+        & $check "digests[$i].jobs.exclude" (Get-VAProp $d 'jobs.exclude') 'excludes nothing'
+        & $check "digests[$i].jobs.jobTypes" (Get-VAProp $d 'jobs.jobTypes') 'includes nothing'
+    }
+    & $check 'watch.repositories.exclude' (Get-VAProp $Config 'watch.repositories.exclude') 'excludes nothing'
+    $h = 'watch.health'
+    & $check "$h.services.include" (Get-VAProp $Config "$h.services.include") 'includes nothing'
+    & $check "$h.services.exclude" (Get-VAProp $Config "$h.services.exclude") 'excludes nothing'
+    & $check "$h.services.required" (Get-VAProp $Config "$h.services.required") 'requires nothing'
+    & $check "$h.sessions.excludeJobs" (Get-VAProp $Config "$h.sessions.excludeJobs") 'excludes nothing'
+    & $check "$h.sessions.excludeTypes" (Get-VAProp $Config "$h.sessions.excludeTypes") 'excludes nothing'
+    & $check "$h.sessions.excludeStates" (Get-VAProp $Config "$h.sessions.excludeStates") 'excludes nothing'
+    $i = 0
+    foreach ($r in @(Get-VAProp $Config "$h.sessions.jobs" @())) {
+        $i++
+        if ($r) { & $check "$h.sessions.jobs[$i].job" (Get-VAProp $r 'job') 'the limit never applies' }
+    }
+    & $check "$h.upgrade.processNames" (Get-VAProp $Config "$h.upgrade.processNames") 'matches no process'
+
+    # The name Discord posts as: Discord refuses some, and the sender falls back to 'VeeamAware'.
+    $named = @(@{ Label = 'discord.username'; Value = Get-VAProp $Config 'discord.username' })
+    foreach ($t in @(Get-VAProp $Config 'targets' @())) {
+        if ($t -and "$(Get-VAProp $t 'type')" -eq 'discord') { $named += @{ Label = "Target '$(Get-VAProp $t 'name' '')'"; Value = Get-VAProp $t 'username' } }
+    }
+    foreach ($n in $named) {
+        $u = "$($n.Value)"
+        if (-not $u) { continue }   # empty = the default name
+        $problem = Test-VASetupDiscordName $u
+        if ($problem) { "$($n.Label): username '$u' is refused by Discord ($problem); posts use 'VeeamAware' instead." }
     }
 }
 

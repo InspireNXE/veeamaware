@@ -2,8 +2,9 @@
 # from ConvertFrom-Json), so the installer's prompts stay thin and the editing logic is testable.
 #
 # The first Discord target named "discord" lives in the top-level "discord" block (so discord.* settings in
-# docs\configuration.md apply to it); every other target goes in "targets". Disabled entries (the shipped examples) are
-# not listed, and adding a target with the same name replaces such an entry.
+# docs\configuration.md apply to it); every other target goes in "targets". Disabled entries are not listed.
+# Adding a target with the same name replaces a disabled shipped example, but never a disabled target of the
+# user's own (its name counts as taken).
 
 $script:VASetupTypes = [ordered]@{
     discord = @{ Label = 'Discord channel'; Hint = 'Channel settings > Integrations > Webhooks > New Webhook > Copy Webhook URL'
@@ -37,10 +38,27 @@ function Get-VASetupTargets {
     }
 }
 
+function Test-VAExampleTarget {
+    <# $true for a shipped example entry (placeholder or example.com URL), which setup may replace. Setup only:
+       Test-VAPlaceholderUrl is shared with the Validate blocks, which must not treat example.com as unset. #>
+    param($Target)
+    $url = "$(Get-VAProp $Target 'url' (Get-VAProp $Target 'webhookUrl' ''))"
+    if (Test-VAPlaceholderUrl $url) { return $true }
+    try { $h = ([uri]$url).Host } catch { return $false }
+    return ($h -match '(^|\.)example\.(com|org|net)$')
+}
+
+function Get-VAKeptDisabledNames {
+    <# Names of disabled targets that are not shipped examples: the user's own, switched off. #>
+    param([Parameter(Mandatory)]$Json)
+    @(@(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and -not (Get-VAProp $_ 'enabled' $true) -and -not (Test-VAExampleTarget $_) } |
+            ForEach-Object { "$(Get-VAProp $_ 'name')" })
+}
+
 function Get-VAFreeTargetName {
-    <# "discord", then "discord-2", "discord-3"... skipping names already in use. #>
+    <# "discord", then "discord-2", "discord-3"... skipping names already in use (a target of the user's own that is switched off counts). #>
     param([Parameter(Mandatory)]$Json, [Parameter(Mandatory)][string]$Base)
-    $used = @(Get-VASetupTargets $Json | ForEach-Object Name)
+    $used = @(Get-VASetupTargets $Json | ForEach-Object Name) + @(Get-VAKeptDisabledNames $Json)
     if ($used -notcontains $Base) { return $Base }
     for ($i = 2; ; $i++) { if ($used -notcontains "$Base-$i") { return "$Base-$i" } }
 }
@@ -53,6 +71,7 @@ function Test-VASetupTarget {
     if ("$Url".Trim() -notmatch $spec.Pattern) { return "That doesn't look like a $($spec.Label) URL ($($spec.Example))." }
     if ("$Name" -notmatch '^[A-Za-z0-9][\w.-]*$') { return 'Names use letters, digits, dot, dash and underscore.' }
     if (@(Get-VASetupTargets $Json | Where-Object Name -eq $Name).Count) { return "A target named '$Name' already exists." }
+    if (@(Get-VAKeptDisabledNames $Json) -contains $Name) { return "A target named '$Name' already exists (switched off)." }
     $dup = @(Get-VASetupTargets $Json | Where-Object { $_.Url.TrimEnd('/') -eq "$Url".Trim().TrimEnd('/') })
     if ($dup.Count) { return "Target '$($dup[0].Name)' already posts to that URL." }
 }
@@ -89,8 +108,9 @@ function Add-VASetupTarget {
     if ($Type -eq 'discord') { $entry.webhookUrl = $Url } else { $entry.url = $Url }
     $entry.minSeverity = $MinSeverity
     foreach ($k in $Options.Keys) { $entry[$k] = $Options[$k] }
-    # A disabled entry with this name (one of the shipped examples) is replaced rather than duplicated.
-    $list = @(@(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and "$(Get-VAProp $_ 'name')" -ne $Name })
+    # A disabled shipped example with this name is replaced rather than duplicated. Test-VASetupTarget has
+    # already refused a name held by the user's own disabled target.
+    $list = @(@(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and ("$(Get-VAProp $_ 'name')" -ne $Name -or -not (Test-VAExampleTarget $_)) })
     $list += [pscustomobject]$entry
     $Json | Add-Member targets $list -Force
     return $Name

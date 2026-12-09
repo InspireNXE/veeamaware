@@ -79,7 +79,7 @@ try {
     if ($needRepos) {
         $raw = Test-VARestOptional -What 'repository states' { Get-VARepositoryStates }
         $repos = @($raw | Where-Object { $_ } | ForEach-Object { Get-VARepositoryInfo $_ } |
-                Where-Object { $rn = $_.Name; -not @($config.watch.repositories.exclude | Where-Object { $_ -and $rn -like $_ }) })
+                Where-Object { $rn = $_.Name; -not @($config.watch.repositories.exclude | Where-Object { Test-VANameMatch $rn $_ }) })
         if (-not $WhatIf) { Add-VARepositoryReadings -Infos $repos }
         Add-VARepositoryTrendInfo -Infos $repos
         & $lap "repositories ($($repos.Count))"

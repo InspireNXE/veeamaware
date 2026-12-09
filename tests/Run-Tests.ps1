@@ -639,6 +639,40 @@ It 'WhatIf payload is valid JSON with mentions only on the first message' {
     foreach ($j in $json | Select-Object -Skip 1) { Assert (-not ($j | ConvertFrom-Json).PSObject.Properties['content']) 'content repeated' }
     if ($ShowPayloads) { $json | ForEach-Object { Write-Host $_ } }
 }
+It 'session list keeps the newest sessions past the item cap and returns oldest first' {
+    & (Get-Module VeeamAware) {
+        # 6000 sessions on the server; ids 1..6000 = oldest..newest.
+        function script:Invoke-VARest { param($Path, $Query)
+            $all = 1..6000
+            if ("$($Query.orderAsc)" -eq 'false') { [array]::Reverse($all) }
+            $page = @($all | Select-Object -Skip ([int]$Query.skip) -First ([int]$Query.limit) | ForEach-Object { [pscustomobject]@{ id = $_ } })
+            [pscustomobject]@{ data = $page; pagination = [pscustomobject]@{ total = 6000 } } }
+        $s = @(Get-VARestSessions)
+        if ($s.Count -lt 5000 -or $s.Count -gt 5200) { throw "got $($s.Count) sessions" }
+        if ($s[-1].id -ne 6000) { throw "newest session dropped: last is $($s[-1].id)" }
+        if ($s[0].id -ne 6000 - $s.Count + 1) { throw "not a contiguous newest window: first is $($s[0].id)" }
+        $ids = @($s | ForEach-Object id)
+        if ((@($ids | Sort-Object { [int]$_ }) -join ',') -ne ($ids -join ',')) { throw 'not oldest-first' }
+    }
+}
+It 'a session that shifts onto two pages is listed once; items without an id are kept' {
+    & (Get-Module VeeamAware) {
+        # Newest first, as requested. Id 101 closes page 1 and opens page 2 (a session ended mid-read).
+        $script:server = @(300..101) + @(101) + @(100..1)
+        function script:Invoke-VARest { param($Path, $Query)
+            $page = @($script:server | Select-Object -Skip ([int]$Query.skip) -First ([int]$Query.limit) | ForEach-Object { [pscustomobject]@{ id = $_ } })
+            [pscustomobject]@{ data = $page; pagination = [pscustomobject]@{ total = $script:server.Count } } }
+        $s = @(Get-VARestSessions)
+        if ($s.Count -ne 300) { throw "got $($s.Count) sessions, expected 300" }
+        if (@($s | Where-Object id -eq 101).Count -ne 1) { throw 'session 101 counted twice' }
+        if ($s[0].id -ne 1 -or $s[-1].id -ne 300) { throw "order: $($s[0].id) .. $($s[-1].id)" }
+        # No id to compare: both stay.
+        $script:server = @(3, 2, 2, 1)
+        function script:Invoke-VARest { param($Path, $Query)
+            [pscustomobject]@{ data = @([pscustomobject]@{ id = 'a' }, [pscustomobject]@{ state = 'x' }, [pscustomobject]@{ state = 'x' }); pagination = [pscustomobject]@{ total = 3 } } }
+        if (@(Get-VARestSessions).Count -ne 3) { throw 'items without an id were dropped' }
+    }
+}
 
 Import-Module (Join-Path $root 'src\VeeamAware.psm1') -Force   # drop the REST mock
 Set-VAStatePath (Join-Path $tmp 'targets-state.json')
@@ -810,7 +844,8 @@ It 'a log title with an unbalanced [ does not break the failure card' {
     Assert (@($r.quotes | Where-Object { $_['text'] -like '*requires upgrade*' }).Count -eq 1) 'hint not quoted'
 }
 It 'a ``` in an object name does not break out of the Discord code block' {
-    $b = Format-VACodeBlock @('vm```x  ok', 'plain') $false
+    # Escaping moved from Format-VACodeBlock (fences only) to the lines, before they are packed into fields.
+    $b = @(New-VACodeFields -Name 'x' -Lines @('vm```x  ok', 'plain') -Ansi $false)[0].value
     Assert-Eq ([regex]::Matches($b, '```').Count) 2
     Assert ($b.Contains('vm`' + [char]0x200B + '`')) 'the name was not kept readable'
 }
@@ -886,6 +921,35 @@ It 'loads a plugin from VEEAMAWARE_PLUGIN_PATH and routes events to it' {
         Assert (@(Test-VAConfig $pc | Where-Object { $_ -like "*'file': path is required*" }).Count -eq 1) 'plugin validation not run'
     }
     finally { Remove-Item Env:VEEAMAWARE_PLUGIN_PATH; Import-Module (Join-Path $root 'src\VeeamAware.psm1') -Force }
+}
+It 'code fields with ``` in names stay within 1024 characters and keep the closing fence' {
+    $fence = '```'
+    $lines = @(1..40 | ForEach-Object { "vm$fence$_$fence-$('n' * 20)$fence" })
+    $fields = @(New-VACodeFields -Name 'Jobs' -Lines $lines -Ansi $false)
+    Assert ($fields.Count -ge 2) "expected the lines to spill into several fields, got $($fields.Count)"
+    foreach ($f in $fields) {
+        Assert ($f.value.Length -le 1024) "field is $($f.value.Length) chars"
+        Assert ($f.value.EndsWith($fence)) 'closing fence lost'
+        Assert (([regex]::Matches($f.value, '```')).Count -eq 2) 'a name closed the block early'
+    }
+    Assert-DiscordLimits @([ordered]@{ title = 't'; fields = $fields }) | Out-Null
+}
+It 'a multi-line note is small print on every line' {
+    $rep = New-VADigestReport @digestArgs
+    $rep.note = "Watcher is stale.`nVersion 13.0.1 is available."
+    $emb = @(ConvertTo-VADiscordEmbeds -Report $rep)
+    $lines = @($emb[0].description -split "`n")
+    Assert ($lines -contains '-# Watcher is stale.') "first line: $($emb[0].description)"
+    Assert ($lines -contains '-# Version 13.0.1 is available.') "second line: $($emb[0].description)"
+}
+It 'a Discord username Discord refuses is replaced, so alerts still post' {
+    $name = { param($u) $c = @{ discord = @{ webhookUrl = 'https://discord.com/api/webhooks/1/aaa'; username = $u } }
+        $e = @([ordered]@{ title = 't'; description = 'd' })
+        @(Send-VADiscord -Config $c -Embeds $e -WhatIf 3>$null 4>$null 6>$null | Where-Object { $_ -like '{*' } | ForEach-Object { ($_ | ConvertFrom-Json).username }) }
+    Assert-Eq (& $name 'Veeam Discord Bot') 'VeeamAware'
+    Assert-Eq (& $name ('x' * 81)) 'VeeamAware'
+    Assert-Eq (& $name 'Backups') 'Backups'
+    Assert-Eq (& $name '') 'VeeamAware'
 }
 
 Write-Host 'PowerShell data source'
@@ -1058,6 +1122,25 @@ It 'reads -Target specs' {
     Assert-Eq "$($t.Type)|$($t.Name)|$($t.MinSeverity)|$($t.Url)" 'teams|ops|warning|https://x.example/y'
     Assert-Eq (ConvertFrom-VATargetSpec 'discord=https://d/1').MinSeverity 'info'
     Assert-Eq (Format-VAMaskedUrl 'https://discord.com/api/webhooks/1/secret') 'https://discord.com/…'
+}
+It "never replaces a user's own switched-off target, only the shipped examples" {
+    $j = & $exampleJson; $j.discord.webhookUrl = ''
+    $own = [pscustomobject]@{ type = 'teams'; name = 'teams'; enabled = $false; url = 'https://prod.logic.azure.com/workflows/mine'; tokenFile = 'C:\secrets\t.xml' }
+    $j.targets = @(@($j.targets | Where-Object name -ne 'teams') + $own)
+    Assert-Eq (Add-VASetupTarget -Json $j -Type teams -Url 'https://prod.logic.azure.com/workflows/other') 'teams-2'
+    $kept = @($j.targets | Where-Object name -eq 'teams')[0]
+    Assert-Eq $kept.tokenFile 'C:\secrets\t.xml'
+    $threw = $null; try { Add-VASetupTarget -Json $j -Type teams -Name teams -Url 'https://prod.logic.azure.com/workflows/third' } catch { $threw = $_.Exception.Message }
+    Assert ($threw -match "'teams' already exists \(switched off\)") "threw: $threw"
+    Assert-Eq @($j.targets | Where-Object name -eq 'teams').Count 1
+    # The shipped example (replace-me, or an example.com host) is still replaced.
+    $k = & $exampleJson; $k.discord.webhookUrl = ''
+    Assert-Eq (Add-VASetupTarget -Json $k -Type teams -Url 'https://prod.logic.azure.com/workflows/x') 'teams'
+    Assert-Eq (Add-VASetupTarget -Json $k -Type webhook -Name automation -Url 'https://hooks.contoso.com/v') 'automation'
+    Assert-Eq @($k.targets | Where-Object name -eq 'teams').Count 1
+    Assert-Eq @($k.targets | Where-Object name -eq 'automation').Count 1
+    Assert (Test-VAExampleTarget ([pscustomobject]@{ url = 'https://x.example.org/h' })) 'example.org'
+    Assert (-not (Test-VAExampleTarget ([pscustomobject]@{ url = 'https://notexample.com/h' }))) 'look-alike host'
 }
 
 Write-Host 'Installer settings menu'
@@ -1717,6 +1800,76 @@ It 'a required service reported Missing stays alerted' {
 It 'service include/exclude names with brackets match literally' {
     $r = (Get-VAServiceSnapshot ([ordered]@{ include = @('Veeam[x]*'); exclude = @(); required = @('NoSuchSvc[1]') }))
     Assert-Eq (@($r | Where-Object Status -eq 'Missing' | ForEach-Object Name) -join ',') 'NoSuchSvc[1]'
+}
+It 'Test-VANameMatch: literal brackets match, wildcards work, a bad pattern matches nothing' {
+    Assert (Test-VANameMatch 'Repo [old]' 'Repo [old]') 'a name with brackets matches itself'
+    Assert (Test-VANameMatch 'Veeam[x' 'Veeam[x') 'even when the pattern is not a valid wildcard'
+    Assert (-not (Test-VANameMatch 'Veeam[xy' 'Veeam[x')) 'an invalid pattern matches nothing else'
+    Assert (Test-VANameMatch 'Veeam Backup' 'Veeam*') '* still works'
+    Assert (Test-VANameMatch 'Job 1' 'Job ?') '? still works'
+    Assert (-not (Test-VANameMatch 'Other' 'Veeam*')) 'no match'
+    Assert (-not (Test-VANameMatch 'x' '')) 'empty pattern'
+    Assert (-not (Test-VANameMatch 'x' $null)) 'null pattern'
+    Assert (-not (Test-VANameMatch $null 'a*')) 'null name'
+    Assert (Test-VAWildcardPattern 'Veeam*') 'valid'
+    Assert (-not (Test-VAWildcardPattern 'Veeam[x')) 'invalid'
+}
+It 'Test-VAJobMatch: an invalid exclude pattern does not throw' {
+    $m = @{ jobs = @('*'); exclude = @('Veeam[x') }
+    Assert (Test-VAJobMatch $m 'Backup 1' 'Backup') 'still matches'
+    Assert (-not (Test-VAJobMatch @{ jobs = @('Veeam[x') } 'Backup 1' 'Backup')) 'a bad include matches nothing'
+    Assert (Test-VAJobMatch @{ jobs = @('SQL [Prod]') } 'SQL [Prod]' 'Backup') 'a name with brackets matches itself'
+    Assert (-not (Test-VAJobMatch @{ jobTypes = @('Back[up') } 'x' 'Backup')) 'a bad job type matches nothing'
+}
+It 'Get-VAStuckLimitHours: a rule for a name with brackets applies to that job' {
+    $c = (New-MockConfig).watch.health.sessions
+    $c.jobs = @([pscustomobject]@{ job = 'Backup [SQL]'; hours = 30 }, [pscustomobject]@{ job = 'Veeam[x'; hours = 99 })
+    Assert-Eq (Get-VAStuckLimitHours $c 'Backup [SQL]' $null) 30
+    Assert-Eq (Get-VAStuckLimitHours $c 'Other' $null) 12
+    # and the stuck check agrees: the rule's hours apply as given (a 0.05 h rule fires below minHours)
+    $c.jobs = @([pscustomobject]@{ job = 'Job [SQL]'; hours = 0.05 })
+    $s = New-RunSession 'quick' 0.1; $s.name = 'Job [SQL]'
+    Assert-Eq (Update-VAStuckSessions $c @($s) (New-VAHealthState) $t0).Events.Count 1
+}
+It 'stuck sessions: REST progress is top-level, so a stall is seen' {
+    $c = (New-MockConfig).watch.health.sessions
+    $rest = { param($pct, $now) [pscustomobject]@{ id = 'rest1'; jobId = 'job-rest1'; name = 'REST job'; sessionType = 'BackupJob'; state = 'Working'
+            endTime = $null; creationTime = $t0.AddHours(-0.5).ToString('o'); progressPercent = $pct } }
+    Assert-Eq (Get-VASessionProgressSignature (& $rest 55)) '55||'
+    $h = New-VAHealthState
+    Assert-Eq (Update-VAStuckSessions $c @(& $rest 55) $h $t0).Events.Count 0
+    $r = Update-VAStuckSessions $c @(& $rest 55) $h $t0.AddMinutes(250)
+    Assert-Eq $r.Events.Count 1
+    Assert-Eq $r.Events[0].details.reason 'stalled'
+    Assert ("$($r.Events | ConvertTo-Json -Depth 6 -Compress)" -match '55') 'the event shows the percent'
+}
+It 'stuck sessions: a REST placeholder end time (0001-01-01) still means running' {
+    $c = (New-MockConfig).watch.health.sessions
+    $s = New-RunSession 'placeholder' 13
+    $s.endTime = [datetime]'0001-01-01'
+    Assert-Eq (Update-VAStuckSessions $c @($s) (New-VAHealthState) $t0).Events.Count 1
+    $done = New-RunSession 'done' 13
+    $done.endTime = $t0.UtcDateTime.AddHours(-1)
+    Assert-Eq (Update-VAStuckSessions $c @($done) (New-VAHealthState) $t0).Events.Count 0
+}
+It 'invalid wildcard patterns and refused Discord names in the config are warnings, not errors' {
+    $p = Join-Path $tmp 'bad-patterns.json'
+    @'
+{"discord":{"webhookUrl":"https://discord.com/api/webhooks/1/a-b","username":"My Discord bot"},
+ "targets":[{"type":"discord","name":"oncall","webhookUrl":"https://discord.com/api/webhooks/2/c-d","username":"Veeam Discord Bot"},
+            {"type":"discord","name":"fine","webhookUrl":"https://discord.com/api/webhooks/3/e-f","username":"Veeam Alerts"}],
+ "routing":{"rules":[{"name":"r","match":{"jobs":["Veeam[x"]},"failure":"immediate"}]},
+ "watch":{"repositories":{"exclude":["Veeam[x","Repo [old]"]},"health":{"services":{"exclude":["Svc[1"]}}}}
+'@ | Set-Content $p
+    $c = Get-VAConfig -Path $p
+    Assert-Eq (@($c.watch.repositories.exclude) -join ',') 'Veeam[x,Repo [old]'
+    $w = @(Get-VAConfigWarnings)
+    foreach ($want in "watch.repositories.exclude: pattern 'Veeam[x' is not a valid wildcard and matches nothing (excludes nothing)",
+        "watch.health.services.exclude: pattern 'Svc[1'", "routing.rules[1].match.jobs: pattern 'Veeam[x'",
+        "Target 'oncall': username 'Veeam Discord Bot' is refused by Discord", "discord.username: username 'My Discord bot' is refused") {
+        Assert (@($w | Where-Object { $_.StartsWith($want) }).Count -eq 1) "missing warning '$want' in: $($w -join '; ')"
+    }
+    Assert (-not @($w | Where-Object { $_.Contains("Repo [old]") -or $_.Contains("'fine'") }).Count) 'valid patterns and names are not flagged'
 }
 
 Write-Host 'Updates'

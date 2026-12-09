@@ -130,9 +130,9 @@ function Get-VAServiceSnapshot {
     $found = @{}
     foreach ($svc in @(Get-Service -ErrorAction SilentlyContinue)) {
         $name = "$($svc.Name)"; $display = "$($svc.DisplayName)"
-        $isRequired = @($required | Where-Object { $name -eq $_ -or $name -like $_ }).Count -gt 0
-        $included = @($include | Where-Object { $name -eq $_ -or $name -like $_ -or $display -eq $_ -or $display -like $_ }).Count -gt 0
-        $excluded = @($exclude | Where-Object { $name -eq $_ -or $name -like $_ -or $display -eq $_ -or $display -like $_ }).Count -gt 0
+        $isRequired = @($required | Where-Object { Test-VANameMatch $name $_ }).Count -gt 0
+        $included = @($include | Where-Object { (Test-VANameMatch $name $_) -or (Test-VANameMatch $display $_) }).Count -gt 0
+        $excluded = @($exclude | Where-Object { (Test-VANameMatch $name $_) -or (Test-VANameMatch $display $_) }).Count -gt 0
         $auto = "$($svc.StartType)" -like 'Automatic*'
         if (-not ($isRequired -or ($included -and $auto -and -not $excluded))) { continue }
         $found[$name] = $true
@@ -181,7 +181,7 @@ function Get-VAUpgradeSignals {
             if ($name -like 'Veeam.Updater*') { continue }
             $exe = "$($p.ExecutablePath)"
             $where = "$exe $($p.CommandLine)"
-            $byName = @($patterns | Where-Object { $name -eq $_ -or $name -like $_ }).Count -gt 0
+            $byName = @($patterns | Where-Object { Test-VANameMatch $name $_ }).Count -gt 0
             $byInstaller = $name -match '^(msiexec|setup)$' -and $where -match 'veeam'
             $bySigner = $false
             if (-not ($byName -or $byInstaller) -and $exe -and
@@ -354,7 +354,8 @@ function Update-VAServiceHealth {
 function Get-VASessionProgressSignature {
     <# What "progress" means for the stall check: percent plus processed/transferred bytes. #>
     param($Session)
-    "$(Get-VAProp $Session 'progress.progressPercent' '')|$(Get-VAProp $Session 'progress.processedSize' '')|$(Get-VAProp $Session 'progress.transferredSize' '')"
+    # The PowerShell provider nests progress; REST sessions carry progressPercent at the top level.
+    "$(Get-VAProp $Session 'progress.progressPercent' (Get-VAProp $Session 'progressPercent' ''))|$(Get-VAProp $Session 'progress.processedSize' '')|$(Get-VAProp $Session 'progress.transferredSize' '')"
 }
 
 function Get-VAStuckLimitHours {
@@ -366,7 +367,7 @@ function Get-VAStuckLimitHours {
     #>
     param($Settings, [string]$JobName, $Typical)
     foreach ($r in @(Get-VAProp $Settings 'jobs' @())) {
-        if ($r -and $JobName -like "$(Get-VAProp $r 'job' '')") { return [double](Get-VAProp $r 'hours' (Get-VAProp $Settings 'hours' 12)) }
+        if ($r -and (Test-VANameMatch $JobName "$(Get-VAProp $r 'job' '')")) { return [double](Get-VAProp $r 'hours' (Get-VAProp $Settings 'hours' 12)) }
     }
     $factor = [double](Get-VAProp $Settings 'usualFactor' 3)
     if ($factor -gt 0 -and $Typical -is [timespan] -and $Typical.TotalSeconds -gt 0) {
@@ -392,10 +393,11 @@ function Update-VAStuckSessions {
     $excludeJobs = @(Get-VAProp $Settings 'excludeJobs' @())
     $minHours = [double](Get-VAProp $Settings 'minHours' 2)
     $stallMinutes = [double](Get-VAProp $Settings 'noProgressMinutes' 240)
-    $running = @($Sessions | Where-Object { $_ -and "$($_.state)" -ne 'Stopped' -and -not (Get-VAProp $_ 'endTime') } | Where-Object {
+    $running = @($Sessions | Where-Object { $_ -and "$($_.state)" -ne 'Stopped' -and -not (ConvertTo-VADate (Get-VAProp $_ 'endTime')) } | Where-Object {
+            # ConvertTo-VADate: REST's 0001-01-01 placeholder end time (a DateTime, so truthy) still means "running"
             $t = "$($_.sessionType)"; $st = "$($_.state)"; $n = "$($_.name)"
-            -not (@($excludeTypes | Where-Object { $t -eq $_ -or $t -like $_ }).Count) -and -not (@($excludeStates | Where-Object { $st -eq $_ -or $st -like $_ }).Count) -and
-            -not (@($excludeJobs | Where-Object { $n -eq $_ -or $n -like $_ }).Count)
+            -not (@($excludeTypes | Where-Object { Test-VANameMatch $t $_ }).Count) -and -not (@($excludeStates | Where-Object { Test-VANameMatch $st $_ }).Count) -and
+            -not (@($excludeJobs | Where-Object { Test-VANameMatch $n $_ }).Count)
         })
     $progress = [ordered]@{}
     $alerted = @($Health.stuckAlerted)
@@ -433,7 +435,7 @@ function Update-VAStuckSessions {
         }
         $limit = Get-VAStuckLimitHours $Settings "$($s.name)" $typical
         # A sessions.jobs rule's hours apply as given; minHours is the floor for the guessed limits only.
-        $ruled = @(@(Get-VAProp $Settings 'jobs' @()) | Where-Object { $_ -and "$($s.name)" -like "$(Get-VAProp $_ 'job' '')" }).Count -gt 0
+        $ruled = @(@(Get-VAProp $Settings 'jobs' @()) | Where-Object { $_ -and (Test-VANameMatch "$($s.name)" "$(Get-VAProp $_ 'job' '')") }).Count -gt 0
         $reason = $null
         if ($limit -gt 0 -and $elapsed.TotalHours -ge $(if ($ruled) { $limit } else { [Math]::Max($limit, $minHours) })) { $reason = 'long' }
         # An all-zero/empty signature means the session reports no progress at all (e.g. a job type without it), not that it stalled.
@@ -610,7 +612,7 @@ function Get-VAServiceStopReason {
 function New-VAStuckSessionEvent {
     param([Parameter(Mandatory)]$Session, [string]$Reason, [timespan]$Elapsed, [double]$LimitHours, $Typical, [timespan]$Stalled, [int]$Reminder)
     $s = $Session
-    $pct = Get-VAProp $s 'progress.progressPercent'
+    $pct = Get-VAProp $s 'progress.progressPercent' (Get-VAProp $s 'progressPercent')
     $warn = Get-VAStatusInfo 'Warning'
     $start = ConvertTo-VADate $s.creationTime
     $why = if ($Reason -eq 'stalled') { "no progress for $(Format-VADuration $Stalled)" } else { "running $(Format-VADuration $Elapsed)" }

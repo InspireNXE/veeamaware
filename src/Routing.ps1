@@ -29,12 +29,12 @@ function Test-VAJobMatch {
     $jobs = @(Get-VAProp $Match 'jobs' @()) | Where-Object { $_ }
     $types = @(Get-VAProp $Match 'jobTypes' @()) | Where-Object { $_ }
     $exclude = @(Get-VAProp $Match 'exclude' @()) | Where-Object { $_ }
-    # -eq first: a name like "SQL [Prod]" must match itself even though [ ] are wildcard syntax
-    if ($exclude | Where-Object { $JobName -eq $_ -or $JobName -like $_ }) { return $false }
-    if ($jobs -and -not ($jobs | Where-Object { $JobName -eq $_ -or $JobName -like $_ })) { return $false }
+    # Test-VANameMatch: a name like "SQL [Prod]" matches itself, and a broken pattern matches nothing instead of throwing
+    if ($exclude | Where-Object { Test-VANameMatch $JobName $_ }) { return $false }
+    if ($jobs -and -not ($jobs | Where-Object { Test-VANameMatch $JobName $_ })) { return $false }
     if ($types) {
         $friendly = Get-VAFriendlyType $SessionType
-        if (-not ($types | Where-Object { $SessionType -eq $_ -or $SessionType -like $_ -or $friendly -eq $_ -or $friendly -like $_ })) { return $false }
+        if (-not ($types | Where-Object { (Test-VANameMatch $SessionType $_) -or (Test-VANameMatch $friendly $_) })) { return $false }
     }
     return $true
 }

@@ -149,13 +149,19 @@ function Format-VAAnsi {
     "$([char]27)[2;${code}m$Text$([char]27)[0m"
 }
 
+function Protect-VACodeLine {
+    <# A ``` inside a line (an object named "vm```x") would close the block early; split it with zero-width spaces. #>
+    param([AllowNull()][string]$Line)
+    $zw = [string][char]0x200B
+    "$Line" -replace '```', ('`' + $zw + '`' + $zw + '`')
+}
+
 function Format-VACodeBlock {
+    # Only adds the fences. Lines must already be through Protect-VACodeLine: that adds 4 characters per ```,
+    # so it has to happen before the lines are packed into 1000-character chunks, not after.
     param([string[]]$Lines, [bool]$Ansi)
     $lang = if ($Ansi) { 'ansi' } else { '' }
-    # A ``` inside a line (an object named "vm```x") would close the block early; split it with zero-width spaces.
-    $zw = [string][char]0x200B
-    $safe = @($Lines | ForEach-Object { "$_" -replace '```', ('`' + $zw + '`' + $zw + '`') })
-    "``````$lang`n$($safe -join "`n")`n``````"
+    "``````$lang`n$($Lines -join "`n")`n``````"
 }
 
 function Format-VADiscordParts {
@@ -266,6 +272,7 @@ function New-VACodeFields {
     two "(cont.)" fields. Past that, the last field ends with how many lines were left out.
     #>
     param([string]$Name, [string[]]$Lines, [bool]$Ansi, [int]$MaxFields = 3)
+    $Lines = @($Lines | ForEach-Object { Protect-VACodeLine $_ })   # before chunking: escaping makes lines longer
     $chunks = Split-VALinesToChunks $Lines 1000   # returns its array whole (no @(): that would nest it)
     $hidden = 0
     if ($chunks.Count -gt $MaxFields) {
@@ -295,8 +302,9 @@ function ConvertTo-VADiscordEmbeds {
     $head = "$($r.icon) **$($r.label)**".Trim()
     $sum = Format-VADiscordParts $r.summary
     if ($sum) { $head += " · $sum" }
-    $gauge = if ($r.gauge) { $bar = Format-VARepositoryBar $r.gauge $Ansi; if ($bar) { "`n" + (Format-VACodeBlock @($bar) $Ansi) } } else { '' }
-    $note = if ($r.note) { "`n`n-# $($r.note)" } else { '' }
+    $gauge = if ($r.gauge) { $bar = Format-VARepositoryBar $r.gauge $Ansi; if ($bar) { "`n" + (Format-VACodeBlock @(Protect-VACodeLine $bar) $Ansi) } } else { '' }
+    # "-#" small print covers one line only, so every line of a multi-line note gets its own prefix.
+    $note = if ($r.note) { "`n`n" + ((@("$($r.note)" -split '\r?\n') | Where-Object { $_.Trim() } | ForEach-Object { "-# $_" }) -join "`n") } else { '' }
     $quoteLines = @(foreach ($q in $r.quotes) {
             if ($q['title']) {
                 $l1 = "> $(if ($q['icon']) { "$($q['icon']) " })**$(Protect-VAMarkdown $q['title'])**"
@@ -444,6 +452,12 @@ function Send-VADiscord {
     if ($thread) { $uri += "&thread_id=$thread" }
     $username = "$(Get-VAProp $d 'username' '')"
     $avatar = "$(Get-VAProp $d 'avatarUrl' '')"
+    # Discord answers 400 to every post with a username it refuses; fall back so alerts keep flowing.
+    $nameProblem = if ($username) { Test-VASetupDiscordName $username }
+    if ($nameProblem) {
+        Write-VALog "Discord: the configured username '$username' is not allowed: $nameProblem Posting as 'VeeamAware' instead." -Level Warning
+        $username = 'VeeamAware'
+    }
     $first = $true
     $batches = Group-VAEmbeds $Embeds   # already an array of batches (no @(), which would nest it)
     $posted = 0
