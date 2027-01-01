@@ -465,7 +465,7 @@ function Get-VAPSRepositoryStates {
             name       = "$(Get-VAPSField $r $f.Name '')"
             type       = $type
             capacityGB = if ($total) { [Math]::Round($total / 1GB, 2) } else { 0 }
-            freeGB     = if ($null -ne $free) { [Math]::Round($free / 1GB, 2) } else { 0 }
+            freeGB     = if ($null -ne $free) { [Math]::Round($free / 1GB, 2) } else { $null }   # unreadable is not "0 free"
             isOnline   = -not [bool](Get-VAPSField $r $f.Unavailable $false)
         }
     }
@@ -477,7 +477,10 @@ function Get-VAPSRepositoryStates {
         $total = 0.0; $free = 0.0
         foreach ($e in @(try { Invoke-VAPSCmdlet RepositoryExtent @{ Repository = $so; ErrorAction = 'SilentlyContinue' } } catch { })) {
             $sp = & $space (Get-VAPSField $e $f.ExtentRepository)
-            if ($sp.total) { $total += $sp.total; $free += [double]$sp.free }
+            if (-not $sp.total) { continue }
+            $total += $sp.total
+            # One unreadable extent makes the sum unknown; counting it as 0 would understate the free space.
+            $free = if ($null -ne $free -and $null -ne $sp.free) { $free + [double]$sp.free } else { $null }
         }
         & $toState $so $total $free 'ScaleOut'
     }

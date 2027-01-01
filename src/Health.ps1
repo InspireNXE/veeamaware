@@ -23,6 +23,7 @@ function New-VAHealthState {
         servicesOutageSince = $null        # when the first alerted service went down
         sessionProgress   = [ordered]@{}   # running session id -> { p: progress signature, at: when it last changed }
         stuckAlerted      = @()            # session ids an "appears stuck" alert was sent for
+        stuckSent         = @()            # the same, kept after the session ends so its report can resolve the alert (last 200)
         watchFailures     = 0              # watcher runs failed in a row
         watchFailingSince = $null
         watchLastError    = $null
@@ -44,13 +45,18 @@ function ConvertTo-VAHealthState {
     $h = New-VAHealthState
     if ($Health -is [System.Collections.IDictionary]) { foreach ($k in @($Health.Keys)) { $h[$k] = $Health[$k] } }
     foreach ($k in 'serviceDownSince', 'sessionProgress') { if ($h[$k] -isnot [System.Collections.IDictionary]) { $h[$k] = [ordered]@{} } }
-    foreach ($k in 'servicesAlerted', 'stuckAlerted') { $h[$k] = @($h[$k] | Where-Object { $_ } | ForEach-Object { "$_" }) }
-    foreach ($k in @($h.serviceDownSince.Keys)) { $h.serviceDownSince[$k] = ConvertTo-VAIsoString $h.serviceDownSince[$k] }
+    foreach ($k in 'servicesAlerted', 'stuckAlerted', 'stuckSent') { $h[$k] = @($h[$k] | Where-Object { $_ } | ForEach-Object { "$_" }) }
+    # A stored time that cannot be read (another calendar's year) counts as not set: the checks subtract these from now.
+    $time = { param($v) $v = ConvertTo-VAIsoString $v; if (ConvertTo-VADate $v) { $v } else { $null } }
+    foreach ($k in @($h.serviceDownSince.Keys)) {
+        $v = & $time $h.serviceDownSince[$k]
+        if ($v) { $h.serviceDownSince[$k] = $v } else { $h.serviceDownSince.Remove($k) }
+    }
     foreach ($k in @($h.sessionProgress.Keys)) {
         $p = $h.sessionProgress[$k]
-        if ($p -is [System.Collections.IDictionary]) { foreach ($d in 'at', 'ra') { if ($p.Contains($d)) { $p[$d] = ConvertTo-VAIsoString $p[$d] } } } else { $h.sessionProgress.Remove($k) }
+        if ($p -is [System.Collections.IDictionary]) { foreach ($d in 'at', 'ra') { if ($p.Contains($d)) { $p[$d] = & $time $p[$d] } } } else { $h.sessionProgress.Remove($k) }
     }
-    foreach ($k in 'watchFailingSince', 'watchAlertedAt', 'servicesAlertedAt', 'servicesUpSince', 'servicesOutageSince', 'upgradeSince', 'quietUntil', 'maintenanceUntil', 'staleAlertedAt') { $h[$k] = ConvertTo-VAIsoString $h[$k] }
+    foreach ($k in 'watchFailingSince', 'watchAlertedAt', 'servicesAlertedAt', 'servicesUpSince', 'servicesOutageSince', 'upgradeSince', 'quietUntil', 'maintenanceUntil', 'staleAlertedAt') { $h[$k] = & $time $h[$k] }
     $h.watchFailures = [int]$h.watchFailures
     $h.watchReminders = [int]$h.watchReminders
     $h.servicesReminders = [int]$h.servicesReminders
@@ -58,7 +64,7 @@ function ConvertTo-VAHealthState {
     return $h
 }
 
-function Get-VAIso { param([datetimeoffset]$Date) $Date.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+function Get-VAIso { param([datetimeoffset]$Date) $Date.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture) }
 
 function Save-VAHealthState {
     <#
@@ -446,8 +452,16 @@ function Update-VAStuckSessions {
         }
     }
     $Health.sessionProgress = $progress
+    # Every alerted id, taken before the finished ones are pruned. A new array, so a snapshot can roll it back.
+    $Health.stuckSent = @(@($Health.stuckSent) + @($alerted | Where-Object { @($Health.stuckSent) -notcontains $_ }) | Where-Object { $_ } | Select-Object -Last 200)
     $Health.stuckAlerted = @($alerted | Where-Object { $progress.Contains($_) })
     [pscustomobject]@{ Running = $running; Events = $events.ToArray() }
+}
+
+function Test-VAStuckAlerted {
+    <# Whether an "appears stuck" alert went out for this session, so that its success resolves it. #>
+    param($State, [string]$SessionId)
+    @(Get-VAProp $State 'health.stuckSent' @()) -contains $SessionId -or @(Get-VAProp $State 'health.stuckAlerted' @()) -contains $SessionId
 }
 
 function Get-VATypicalDuration {
@@ -506,7 +520,7 @@ function Get-VAHealthNote {
     $last = ConvertTo-VADate (Get-VAProp $State 'lastWatchUtc')
     if ($last -and ($Now - $last).TotalMinutes -gt [Math]::Max(30, 3 * [int]$IntervalMinutes)) { $lines += "🩺 Watcher last completed $(Format-VADuration ($Now - $last)) ago" }
     $maint = ConvertTo-VADate $h.maintenanceUntil
-    if ($maint -and $maint -gt $Now) { $lines += "🔧 Maintenance mode until $($maint.ToString('yyyy-MM-dd HH:mm')) UTC; health alerts paused" }
+    if ($maint -and $maint -gt $Now) { $lines += "🔧 Maintenance mode until $($maint.ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture)) UTC; health alerts paused" }
     if ($lines) { return ($lines -join "`n") }
     return $null
 }

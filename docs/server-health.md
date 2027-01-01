@@ -47,7 +47,7 @@ This covers services, the watcher and repositories. Settings under `watch.flappi
 - Never before 2 hours (`minHours`), and 12 hours for a job with no history (`hours`).
 - Per-job limits: `jobs`, e.g. `[{ "job": "File server*", "hours": 24 }]`. These apply as given, even under `minHours`. Skip jobs with `excludeJobs`.
 - Backup copy and idle sessions are skipped, since they stay open by design.
-- The alert shares the job's fingerprint, so the job's own report resolves it.
+- The alert shares the job's fingerprint, so the job's own report resolves it when a success is sent right away. A success routed to a digest does not.
 
 ### Watcher
 

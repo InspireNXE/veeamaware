@@ -59,7 +59,7 @@ function ConvertTo-VAIsoTime {
     param([AllowNull()]$Date)
     $d = ConvertTo-VADate $Date
     if ($null -eq $d) { return $null }
-    $d.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    $d.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture)
 }
 
 # ---- Parts ----------------------------------------------------------------------------------------------
@@ -125,7 +125,7 @@ function Format-VAPart {
     #>
     param($Part, [scriptblock]$Time, [scriptblock]$History)
     if ($null -eq $Part) { return $null }
-    if (-not $Time) { $Time = { param($d, $s) if ($s -eq 't') { $d.ToString('HH:mm') + ' UTC' } else { $d.ToString('yyyy-MM-dd HH:mm') + ' UTC' } } }
+    if (-not $Time) { $Time = { param($d, $s) if ($s -eq 't') { $d.ToString('HH:mm', [cultureinfo]::InvariantCulture) + ' UTC' } else { $d.ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture) + ' UTC' } } }
     if (-not $History) { $History = { param($r) Format-VAHistoryStrip $r 'emoji' } }
     if ($Part -is [System.Collections.IDictionary]) {
         if ($Part.Contains('history')) { return ("$(& $History $Part['history']) $($Part['text'])").Trim() }
@@ -432,8 +432,15 @@ function Add-VAHistoryContext {
     $s | Add-Member -NotePropertyName Recovered -NotePropertyValue $false -Force
     $s | Add-Member -NotePropertyName Recent -NotePropertyValue @() -Force
     if ($null -eq $History) { return $s }
-    $s.HistoryKnown = $true
     $hist = @($History | Where-Object { $_ -and "$($_.id)" -ne $s.Id })   # newest first
+    # A catch-up or -Force send reports an older run: whatever finished after it is not part of its past.
+    if ($s.End) {
+        $past = @($hist | Where-Object { $e = ConvertTo-VADate (Get-VAProp $_ 'endTime'); -not $e -or $e -le $s.End })
+        # Only later runs on record: what came before is unknown, which is not the same as "no earlier success".
+        if ($hist.Count -and -not $past.Count) { return $s }
+        $hist = $past
+    }
+    $s.HistoryKnown = $true
     $prior = @($hist | Select-Object -First 6 | ForEach-Object { "$($_.result)" })
     [array]::Reverse($prior)
     $s.Recent = @($prior) + @($s.Result)
@@ -492,7 +499,9 @@ function Format-VARepositoryTrend {
 function Get-VARepositoryInfo {
     param([Parameter(Mandatory)]$Repo)
     $cap = [double](Get-VAProp $Repo 'capacityGB' 0)
-    $free = [double](Get-VAProp $Repo 'freeGB' 0)
+    # Unreadable free space stays unknown ($null): 0 would mean "full" and raise a critical alert.
+    $free = Get-VAProp $Repo 'freeGB'
+    if ($null -ne $free) { $free = [double]$free }
     $used = Get-VAProp $Repo 'usedSpaceGB'
     $online = Get-VAProp $Repo 'isOnline' (Get-VAProp $Repo 'isAvailable' $true)
     [pscustomobject]@{
@@ -501,8 +510,8 @@ function Get-VARepositoryInfo {
         Type        = "$(Get-VAProp $Repo 'type' '')"
         CapacityGB  = $cap
         FreeGB      = $free
-        UsedGB      = if ($null -ne $used) { [double]$used } else { $cap - $free }
-        PercentFree = if ($cap -gt 0) { [Math]::Round(100 * $free / $cap, 1) } else { $null }
+        UsedGB      = if ($null -ne $used) { [double]$used } elseif ($null -ne $free) { $cap - $free } else { $null }
+        PercentFree = if ($cap -gt 0 -and $null -ne $free) { [Math]::Round(100 * $free / $cap, 1) } else { $null }
         Online      = [bool]$online
     }
 }
@@ -700,7 +709,7 @@ function New-VARepositoryReport {
     }[$Level]
     $known = $null -ne $Info.PercentFree
     New-VAReport -Header 'Repository' -Title $Info.Name -Status $m.Status -Icon $m.Icon -Label $m.Word `
-        -Summary @("was $PreviousLevel"; (Format-VARepositoryTrend $Info)) -Gauge $(if ($known) { $Info }) -Note $(if (-not $known) { 'Capacity not reported for this repository.' }) `
+        -Summary @("was $PreviousLevel"; (Format-VARepositoryTrend $Info)) -Gauge $(if ($known) { $Info }) -Note $(if (-not $known) { "$(if ($Info.CapacityGB -gt 0) { 'Free space' } else { 'Capacity' }) not reported for this repository." }) `
         -Facts @(New-VAFact 'Type' $Info.Type) -Timestamp ([datetimeoffset]::UtcNow)
 }
 
@@ -780,6 +789,12 @@ function New-VADigestReport {
         [object[]]$HistorySessions = @(),
         [int]$HistoryDays = 7
     )
+    # A caller's empty $( ) arrives as $null, which has no .Count under StrictMode.
+    $AgentSummaries = @($AgentSummaries | Where-Object { $null -ne $_ })
+    $OtherSessions = @($OtherSessions | Where-Object { $null -ne $_ })
+    $Repositories = @($Repositories | Where-Object { $null -ne $_ })
+    $MalwareEvents = @($MalwareEvents | Where-Object { $null -ne $_ })
+    $HistorySessions = @($HistorySessions | Where-Object { $null -ne $_ })
     $rc = Get-VAProp $Config 'watch.repositories'
     $digestName = "$(Get-VAProp $Digest 'name' 'daily')"
     $kind = if ($digestName -match 'digest$') { $digestName } else { "$digestName digest" }

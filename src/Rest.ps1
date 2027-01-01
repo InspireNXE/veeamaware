@@ -94,7 +94,7 @@ function Invoke-VARest {
         $pairs = foreach ($k in $Query.Keys) {
             if ($null -eq $Query[$k] -or "$($Query[$k])" -eq '') { continue }
             $v = $Query[$k]
-            if ($v -is [datetime] -or $v -is [datetimeoffset]) { $v = ([datetimeoffset]$v).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+            if ($v -is [datetime] -or $v -is [datetimeoffset]) { $v = ([datetimeoffset]$v).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture) }
             '{0}={1}' -f [uri]::EscapeDataString($k), [uri]::EscapeDataString("$v")
         }
         if ($pairs) { $uri += '?' + ($pairs -join '&') }

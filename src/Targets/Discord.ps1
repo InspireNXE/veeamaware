@@ -45,7 +45,7 @@ function New-VAEmbed {
     if ($f.Count) { $embed.fields = $f }
     if ($Footer) { $embed.footer = @{ text = Limit-VAText $Footer $l.Footer } }
     $ts = ConvertTo-VADate $Timestamp
-    if ($ts) { $embed.timestamp = $ts.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+    if ($ts) { $embed.timestamp = $ts.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture) }
     if ($ThumbnailUrl) { $embed.thumbnail = @{ url = $ThumbnailUrl } }
     return $embed
 }
@@ -567,7 +567,9 @@ function Send-VADiscordRaw {
         # 4xx other than 429 will not succeed on retry (bad webhook, invalid payload).
         throw "Discord rejected the message ($code): $(Limit-VAText $resp.Content 500)"
     }
-    throw 'Discord did not accept the message after 5 attempts.'
+    $ex = [System.Exception]::new('Discord did not accept the message after 5 attempts.')
+    $ex.Data['Outage'] = $true   # unreachable or overloaded, not a bad message (see Send-VAEvent)
+    throw $ex
 }
 
 function Send-VADiscordEvent {

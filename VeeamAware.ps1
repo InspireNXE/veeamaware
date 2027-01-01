@@ -26,8 +26,10 @@ $logDir = Join-Path $root 'logs'
 function Write-HookLog([string]$Message) {
     try {
         if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
-        $line = '{0:yyyy-MM-dd HH:mm:ss.fff} [hook] [{1}] {2}' -f (Get-Date), $PID, $Message
-        [System.IO.File]::AppendAllText((Join-Path $logDir ('hook-{0:yyyyMMdd}.log' -f (Get-Date))), $line + [Environment]::NewLine)
+        # Invariant culture: some cultures change ':' and the calendar.
+        $inv = [cultureinfo]::InvariantCulture
+        $line = [string]::Format($inv, '{0:yyyy-MM-dd HH:mm:ss.fff} [hook] [{1}] {2}', (Get-Date), $PID, $Message)
+        [System.IO.File]::AppendAllText((Join-Path $logDir ([string]::Format($inv, 'hook-{0:yyyyMMdd}.log', (Get-Date)))), $line + [Environment]::NewLine)
     }
     catch { }
 }
@@ -37,13 +39,17 @@ try {
     if (-not $SessionId -or -not $JobId) {
         # The Veeam process that runs post-job scripts carries the job and session GUIDs on its command line.
         # Undocumented, so it is only a hint: the worker verifies both IDs against VBR.
-        $parentId = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
-        $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction SilentlyContinue
+        # A hint only, so a WMI failure must not stop the worker when -JobId was given.
         $ids = @()
-        if ($parent -and $parent.CommandLine) {
-            $ids = @([regex]::Matches($parent.CommandLine, $guid) | ForEach-Object Value | Select-Object -Unique)
+        try {
+            $parentId = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
+            $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$parentId" -ErrorAction SilentlyContinue
+            if ($parent -and $parent.CommandLine) {
+                $ids = @([regex]::Matches($parent.CommandLine, $guid) | ForEach-Object Value | Select-Object -Unique)
+            }
+            Write-HookLog "Parent $parentId ($($parent.Name)) has $($ids.Count) GUID(s) on its command line"
         }
-        Write-HookLog "Parent $parentId ($($parent.Name)) has $($ids.Count) GUID(s) on its command line"
+        catch { Write-HookLog "Parent process lookup failed: $($_.Exception.Message)" }
         if ($JobId) {
             if (-not $SessionId) { $SessionId = $ids | Where-Object { $_ -ne $JobId } | Select-Object -First 1 }
         }

@@ -52,7 +52,13 @@ $isHook = { param($c) "$c" -match '^\s*"?[^"]*(pwsh|powershell)(\.exe)?"?\s(.*\s
 $savedPath = Join-Path $PSScriptRoot 'state\replaced-post-job-scripts.json'
 $saved = [ordered]@{}
 if (Test-Path -LiteralPath $savedPath) { foreach ($p in (Get-Content -Raw -LiteralPath $savedPath | ConvertFrom-Json).PSObject.Properties) { $saved[$p.Name] = $p.Value } }
-$savedChanged = $false
+function Save-ReplacedScripts {
+    $dir = Split-Path -Parent $savedPath
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+    # Written aside and renamed, so an interruption cannot leave half a file.
+    $saved | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$savedPath.tmp" -Encoding utf8NoBOM
+    Move-Item -LiteralPath "$savedPath.tmp" -Destination $savedPath -Force
+}
 
 function Set-VAPostScript($Job, $Opts, [bool]$Enabled, [string]$Command) {
     <#
@@ -110,7 +116,7 @@ foreach ($job in (Get-VBRJob -WarningAction SilentlyContinue | Where-Object { "$
                     if ($saved.Contains($id)) { Set-VAPostScript $job $opts ([bool]$saved[$id].enabled) "$($saved[$id].command)" }
                     else { Set-VAPostScript $job $opts $false '' }
                     $status = if ($saved.Contains($id)) { 'removed (your script is back)' } else { 'removed' }
-                    if ($saved.Contains($id)) { $saved.Remove($id); $savedChanged = $true }
+                    if ($saved.Contains($id)) { $saved.Remove($id); Save-ReplacedScripts }
                 }
             }
             else { $status = if ($current) { 'other script (left alone)' } else { 'not attached' } }
@@ -120,19 +126,15 @@ foreach ($job in (Get-VBRJob -WarningAction SilentlyContinue | Where-Object { "$
             $status = if ($enabled) { 'has other script (use -Overwrite)' } else { 'has a disabled script (use -Overwrite)' }
         }
         elseif ($Apply) {
+            # On disk before the job changes: an interruption must not lose the user's script.
+            if ($current -and -not $ours) { $saved[$id] = [ordered]@{ job = $job.Name; enabled = $enabled; command = $current }; Save-ReplacedScripts }
             Set-VAPostScript $job $opts $true $cmd
-            if ($current -and -not $ours) { $saved[$id] = [ordered]@{ job = $job.Name; enabled = $enabled; command = $current }; $savedChanged = $true }
             $status = if ($ours) { 'updated' } elseif ($current) { 'attached (your script saved)' } else { 'attached' }
         }
         elseif ($ours) { $status = 'pending (update the hook)' }
     }
     catch { $status = "failed: $($_.Exception.Message)" }
     $rows.Add([pscustomobject]@{ Job = $job.Name; Type = "$($job.JobType)"; Status = $status; Command = $cmd })
-}
-if ($savedChanged) {
-    $dir = Split-Path -Parent $savedPath
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
-    $saved | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $savedPath -Encoding utf8NoBOM
 }
 
 $manual = @()

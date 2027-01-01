@@ -55,6 +55,10 @@ $firstRun = -not $state.lastWatchUtc
 # up. notifiedSessions stops the overlap from sending anything twice. At most 7 days back.
 $since = if ($firstRun) { $now.AddMinutes(-[int]$w.intervalMinutes) } else {
     $from = ConvertTo-VADate $(if ($state.sessionsSeenUtc) { $state.sessionsSeenUtc } else { $state.lastWatchUtc })
+    if (-not $from) {
+        Write-VALog 'The stored time of the last session read cannot be read; looking back one day.' -Level Warning
+        $from = $now.AddDays(-1)
+    }
     $from = $from.AddMinutes(-15)
     if ($from -lt $now.AddDays(-7)) { $now.AddDays(-7) } else { $from }
 }
@@ -68,10 +72,11 @@ $servicesDown = $false
 $flapSettings = Get-VAFlapSettings $config
 $flaps = $state.flapping
 
+$outages = @{}   # target name -> times unreachable in a row (Send-VAEvent skips it after two)
 $deliver = {
     param($e)
     if ("$(Get-VAProp $e.details 'check' '')" -eq 'flapping') { Write-VALog "Flapping: $($e.title)" -Level Warning }
-    $script:sent += Send-VAEvent -Config $config -Event $e -WhatIf:$WhatIf
+    $script:sent += Send-VAEvent -Config $config -Event $e -WhatIf:$WhatIf -Outages $outages
 }
 
 function Send-WatchEvent($Evt) {
@@ -148,7 +153,7 @@ try {
     }
     if ($wantStuck -and $listRead.Ok) {
         $typical = { param($s) if ("$($s.jobId)") { Get-VATypicalDuration -JobId "$($s.jobId)" } }
-        $snap = Get-HealthSnapshot 'stuckAlerted', 'sessionProgress'
+        $snap = Get-HealthSnapshot 'stuckAlerted', 'stuckSent', 'sessionProgress'
         # Running sessions are what can be stuck, so no state filter here.
         $r = Update-VAStuckSessions -Settings $hs.sessions -Sessions @($sessions | Where-Object { Test-VAReportableSession $_ -AnyState }) `
             -Health $health -Now $now -Quiet:$quiet.Quiet -TypicalDuration $typical -Timing (Get-VAHealthTiming $hs 'sessions')
@@ -171,7 +176,8 @@ try {
                 $tasks = @(Test-VARestOptional -What 'task sessions' { Get-VATaskSessions $id } | Where-Object { $_ })
                 $log = @(Test-VARestOptional -What 'session log' { Get-VASessionLog $id } | Where-Object { $_ })
                 $summary = Add-VASessionContext -Summary (Get-VASessionSummary -Session $s -TaskSessions $tasks -Log $log)
-                Send-WatchEvent (New-VASessionEvent -Config $config -Summary $summary)
+                # $state, not just stuckAlerted: the stuck check above has already dropped finished sessions from that.
+                Send-WatchEvent (New-VASessionEvent -Config $config -Summary $summary -WasStuck:(Test-VAStuckAlerted -State $state -SessionId $id))
                 Write-VALog "Session $id ($($s.name): $($summary.Result)) sent by the watcher (rule '$($route.Rule)')"
             }
             catch {
@@ -181,8 +187,10 @@ try {
                 if (-not $WhatIf) { Remove-VANotifiedSession $id }
                 Write-VALog "Session $id not sent, will retry next run: $why" -Level Error
                 $sessionSendFailed = $true; $sendFailed = $true; if (-not $sendError) { $sendError = $why }
-                # Targets unreachable: every further send would burn a full retry cycle. Bad data in one session: carry on.
-                if ($why -like 'All targets failed*') { break }
+                # Every target unreachable: the rest cannot go out either. Anything else is about this session: carry on.
+                # Only targets that could take a session: a healthy digest-only one says nothing about delivery here.
+                $enabled = @(Get-VATargets $config | Where-Object { $k = @(Get-VATargetOption $_ 'kinds' @('*')); $k -contains '*' -or $k -contains 'session' })
+                if ($enabled.Count -and -not @($enabled | Where-Object { [int]$outages[$_.name] -lt 2 }).Count) { break }
             }
         }
     }
@@ -234,7 +242,6 @@ try {
             $levels = @{}
             $rank = @{ ok = 0; warning = 1; critical = 2; offline = 3 }
             $seen = [System.Collections.Generic.List[object]]::new()
-            $stopSending = $false   # every target failed: no point trying the remaining repositories this run
             foreach ($r in @($repos | Where-Object { $_ })) {
                 $info = Get-VARepositoryInfo $r
                 if (@($w.repositories.exclude | Where-Object { Test-VANameMatch $info.Name $_ })) { continue }
@@ -242,6 +249,8 @@ try {
                 Add-VARepositoryTrendInfo -Infos @($info) -State $state
                 $level = Get-VARepositoryLevel $info $w.repositories
                 $prev = if ($state.repositoryLevels.Contains($info.Id)) { $state.repositoryLevels[$info.Id] } else { 'ok' }
+                # Space that cannot be read is not a recovery: stay low until it can be read again.
+                if ($info.Online -and $null -eq $info.PercentFree -and $prev -in 'warning', 'critical') { $level = $prev }
                 $levels[$info.Id] = $level
                 $worse = $rank[$level] -gt $rank[$prev]
                 $recovered = $level -eq 'ok' -and $prev -ne 'ok' -and $w.repositories.notifyRecovery
@@ -250,7 +259,6 @@ try {
                 if ($worse -or $recovered -or $backOnline) {
                     # repositoryLevels is replaced wholesale below, so a repo whose alert did not go out keeps its previous
                     # level (it retries next run) and the loop carries on: stopping would reset the unvisited repos to 'ok'.
-                    if ($stopSending) { $levels[$info.Id] = $prev; continue }
                     try {
                         Send-WatchEvent (New-VARepositoryAlertEvent -Info $info -Level $level -PreviousLevel $prev)
                         Write-VALog "Repository $($info.Name): $prev -> $level ($($info.PercentFree)% free)"
@@ -260,7 +268,6 @@ try {
                         $levels[$info.Id] = $prev
                         $sendFailed = $true; if (-not $sendError) { $sendError = $why }
                         Write-VALog "Repository $($info.Name) alert not sent, will retry next run: $why" -Level Error
-                        if ($why -like 'All targets failed*') { $stopSending = $true }
                     }
                 }
             }
@@ -313,7 +320,16 @@ try {
             $done = [System.Collections.Generic.List[string]]::new()
             try {
                 if ($firstRun) { foreach ($e in $pending) { $done.Add("$($e.id)") } }
-                else { foreach ($e in $pending) { Send-WatchEvent (New-VAAuthorizationAlertEvent $e); $done.Add("$($e.id)") } }
+                else {
+                    foreach ($e in $pending) {
+                        # One request that cannot be sent must not hide the rest or stop the pass.
+                        try { Send-WatchEvent (New-VAAuthorizationAlertEvent $e); $done.Add("$($e.id)") }
+                        catch {
+                            Write-VALog "Authorization request $($e.id) not sent, will retry next run: $($_.Exception.Message)" -Level Error
+                            $sendFailed = $true; if (-not $sendError) { $sendError = $_.Exception.Message }
+                        }
+                    }
+                }
             }
             finally {
                 # Record what was sent even if a later one failed, so those don't go out again.

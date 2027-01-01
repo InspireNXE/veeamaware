@@ -191,8 +191,10 @@ function Send-VAEvent {
     .SYNOPSIS
     Sends one event to every interested target. A failing target is logged and does not stop the others.
     Returns the number of targets that accepted it; throws only if every interested target failed.
+    $Outages (target name -> outage failures in a row) is kept by a caller that sends many events: a target
+    unreachable twice running is skipped, so it does not cost a full retry cycle for every event after that.
     #>
-    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Event, [string[]]$OnlyTargets, [switch]$WhatIf)
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Event, [string[]]$OnlyTargets, [switch]$WhatIf, [hashtable]$Outages)
     $wanted = @(Get-VATargets $Config | Where-Object {
             (-not $OnlyTargets -or $OnlyTargets -contains $_.name) -and (Test-VATargetWants -Config $Config -Target $_ -Event $Event)
         })
@@ -200,10 +202,16 @@ function Send-VAEvent {
     $ok = 0
     $errors = @()
     foreach ($t in $wanted) {
+        if ($null -ne $Outages -and $Outages[$t.name] -ge 2) {
+            $errors += "$($t.name): skipped, unreachable earlier in this run"
+            Write-VALog "Target '$($t.name)' skipped for '$($Event.title)': unreachable earlier in this run" -Level Error
+            continue
+        }
         try {
             # Collect sender output (WhatIf payloads) so it never leaks into this function's return value.
             $output = @(Send-VATargetEvent -Config $Config -Target $t -Event $Event -WhatIf:$WhatIf)
             $ok++
+            if ($null -ne $Outages) { $Outages[$t.name] = 0 }
             if ($WhatIf) {
                 Write-Host "----- WhatIf: $($t.type) target '$($t.name)' would receive:"
                 $output | ForEach-Object { Write-Host $_ }
@@ -211,6 +219,8 @@ function Send-VAEvent {
             else { Write-VALog "Delivered $($Event.kind) event '$($Event.title)' to $($t.type) target '$($t.name)'" }
         }
         catch {
+            # Only an outage counts: a rejected event (bad data, bad webhook) says nothing about the next one.
+            if ($null -ne $Outages) { $Outages[$t.name] = if ($_.Exception.Data['Outage']) { [int]$Outages[$t.name] + 1 } else { 0 } }
             $errors += "$($t.name): $($_.Exception.Message)"
             Write-VALog "Target '$($t.name)' failed for '$($Event.title)': $($_.Exception.Message)" -Level Error
         }
@@ -257,7 +267,10 @@ function Hide-VAUrlSecret {
 }
 
 function Invoke-VAHttpJson {
-    <# JSON request with retries on 429/5xx/network errors. Returns the parsed response body (or $null). #>
+    <#
+    JSON request with retries on 429/5xx/network errors. Returns the parsed response body (or $null).
+    An error meaning "the service is unreachable or overloaded" has Data['Outage'] set (see Send-VAEvent).
+    #>
     param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Uri, [System.Collections.IDictionary]$Headers = @{},
         [string]$Body, [int]$TimeoutSec = 30, [int]$Attempts = 4)
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
@@ -267,7 +280,11 @@ function Invoke-VAHttpJson {
         }
         try { $resp = Invoke-WebRequest @params }
         catch {
-            if ($attempt -eq $Attempts) { throw "Request to $(Format-VASafeUrl $Uri) failed: $(Hide-VAUrlSecret "$($_.Exception.Message)" $Uri)" }
+            if ($attempt -eq $Attempts) {
+                $ex = [System.Exception]::new("Request to $(Format-VASafeUrl $Uri) failed: $(Hide-VAUrlSecret "$($_.Exception.Message)" $Uri)")
+                $ex.Data['Outage'] = $true
+                throw $ex
+            }
             Start-Sleep -Seconds (2 * $attempt); continue
         }
         $code = [int]$resp.StatusCode
@@ -283,6 +300,7 @@ function Invoke-VAHttpJson {
         }
         $ex = [System.Exception]::new("$Method $(Format-VASafeUrl $Uri) returned $code`: $(Hide-VAUrlSecret (Limit-VAText "$($resp.Content)" 500) $Uri)")
         $ex.Data['StatusCode'] = $code
+        if ($code -eq 429 -or $code -ge 500) { $ex.Data['Outage'] = $true }
         throw $ex
     }
 }

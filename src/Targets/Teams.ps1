@@ -14,7 +14,7 @@ function Format-VATeamsTime {
     <# Adaptive Card date functions: Teams shows the time in each reader's own time zone. #>
     param($Date, [string]$Style)
     if ($null -eq $Date) { return '—' }
-    $iso = $Date.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    $iso = $Date.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture)
     if ($Style -eq 't') { "{{TIME($iso)}}" } else { "{{DATE($iso, SHORT)}} {{TIME($iso)}}" }
 }
 

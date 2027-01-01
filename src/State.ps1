@@ -30,8 +30,8 @@ function New-VAState {
 
 function ConvertTo-VAIsoString {
     param($Value)
-    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
-    if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture) }
+    if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture) }
     return $Value
 }
 
@@ -74,7 +74,7 @@ function Read-VAState {
         $f['flapping'] = [bool]$f['flapping']
     }
     foreach ($id in @($state.repositorySpace.Keys)) {
-        foreach ($r in @($state.repositorySpace[$id])) { if ($r -and $r['d'] -is [datetime]) { $r['d'] = $r['d'].ToString('yyyy-MM-dd') } }
+        foreach ($r in @($state.repositorySpace[$id])) { if ($r -and $r['d'] -is [datetime]) { $r['d'] = $r['d'].ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture) } }
     }
     # ConvertFrom-Json turns ISO timestamps into DateTime; keep them as ISO-8601 UTC strings.
     $state.digests.Remove('Global\VeeamAware-State')   # stray marker written by an earlier build (dynamic-scope clash)
@@ -145,16 +145,24 @@ function Remove-VANotifiedSession {
 
 # ---- Repository space history (for "full in ~N days") ------------------------------------------------------
 
+function ConvertTo-VADay {
+    <# A stored reading's 'd' as a date, or $null when it can't be read or its year is implausible. #>
+    param($Value)
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParseExact("$Value", 'yyyy-MM-dd', [cultureinfo]::InvariantCulture, 'None', [ref]$d) -and (Test-VAYear $d.Year)) { $d }
+}
+
 function Add-VARepositoryReadings {
     <# Records today's free space for each repository (one reading per day, the latest wins; 35 days kept). #>
     param([object[]]$Infos, [datetimeoffset]$At = [datetimeoffset]::UtcNow)
     $infos = @($Infos | Where-Object { $_ -and $_.Id -and $null -ne $_.PercentFree })
     if (-not $infos) { return }
-    $day = $At.UtcDateTime.ToString('yyyy-MM-dd')
+    $day = $At.UtcDateTime.ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture)
     Update-VAState {
         param($s)
         foreach ($i in $infos) {
-            $list = @($s.repositorySpace[$i.Id] | Where-Object { $_ -and "$($_['d'])" -ne $day })
+            # Bad days are dropped here too: a far-future one sorts last and would push new readings out of the 35.
+            $list = @($s.repositorySpace[$i.Id] | Where-Object { $_ -and (ConvertTo-VADay $_['d']) -and "$($_['d'])" -ne $day })
             $list += [ordered]@{ d = $day; free = [Math]::Round([double]$i.FreeGB, 2); cap = [Math]::Round([double]$i.CapacityGB, 2) }
             $s.repositorySpace[$i.Id] = @($list | Sort-Object { "$($_['d'])" } | Select-Object -Last 35)
         }
@@ -168,10 +176,12 @@ function Get-VARepositoryTrend {
     #>
     param([Parameter(Mandatory)]$Info, $State)
     if (-not $State) { $State = Read-VAState }
-    $r = @($State.repositorySpace[$Info.Id] | Where-Object { $_ } | Sort-Object { "$($_['d'])" } | Select-Object -Last 14)
+    if ($null -eq $Info.PercentFree) { return $null }   # free space unknown now: no "full in ~0 days"
+    # A reading whose date can't be read (written under another culture) is left out rather than thrown on.
+    $r = @($State.repositorySpace[$Info.Id] | Where-Object { $_ -and (ConvertTo-VADay $_['d']) } | Sort-Object { "$($_['d'])" } | Select-Object -Last 14)
     if ($r.Count -lt 3) { return $null }
-    $t0 = [datetime]::ParseExact("$($r[0]['d'])", 'yyyy-MM-dd', $null)
-    $xs = @($r | ForEach-Object { ([datetime]::ParseExact("$($_['d'])", 'yyyy-MM-dd', $null) - $t0).TotalDays })
+    $t0 = ConvertTo-VADay $r[0]['d']
+    $xs = @($r | ForEach-Object { ((ConvertTo-VADay $_['d']) - $t0).TotalDays })
     $ys = @($r | ForEach-Object { [double]$_['free'] })
     $mx = ($xs | Measure-Object -Average).Average; $my = ($ys | Measure-Object -Average).Average
     $num = 0.0; $den = 0.0

@@ -37,7 +37,7 @@ switch ($PSCmdlet.ParameterSetName) {
 $h = (Read-VAState).health
 $until = ConvertTo-VADate $h.maintenanceUntil
 if ($until -and $until -gt [datetimeoffset]::UtcNow) {
-    Write-Host "Maintenance mode is ON until $($until.ToLocalTime().ToString('yyyy-MM-dd HH:mm')) (local)$(if ($h.maintenanceReason) { ": $($h.maintenanceReason)" }). Health alerts are paused."
+    Write-Host "Maintenance mode is ON until $($until.ToLocalTime().ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture)) (local)$(if ($h.maintenanceReason) { ": $($h.maintenanceReason)" }). Health alerts are paused."
 }
 else { Write-Host 'Maintenance mode is off. Health alerts are active.' }
-if ($h.upgradeSince) { Write-Host "A Veeam upgrade was detected at $((ConvertTo-VADate $h.upgradeSince).ToLocalTime().ToString('yyyy-MM-dd HH:mm')); health alerts are paused while it runs." }
+if ($h.upgradeSince) { Write-Host "A Veeam upgrade was detected at $((ConvertTo-VADate $h.upgradeSince).ToLocalTime().ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture)); health alerts are paused while it runs." }

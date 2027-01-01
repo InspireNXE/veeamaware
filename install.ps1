@@ -220,6 +220,8 @@ catch {
 finally {
     # Don't leave monitoring switched off (a failure, or Ctrl+C, which skips catch): the watcher is what would
     # tell anyone something is wrong. On success the installer below turns it back on.
+    # Left set, a retry in this window would tell the installer to turn on a task the user has since disabled.
+    if (-not $copied) { Remove-Item Env:\VEEAMAWARE_WATCH_PAUSED -ErrorAction SilentlyContinue }
     if ($watchTask -and -not $copied) { $watchTask | Enable-ScheduledTask | Out-Null }
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }

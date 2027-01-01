@@ -47,7 +47,7 @@ function New-VAEvent {
         fingerprint = $Fingerprint
         resolved    = [bool]$Resolved
         deferred    = [bool]$Deferred
-        occurredAt  = $at.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        occurredAt  = $at.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture)
         source      = [ordered]@{ server = $env:COMPUTERNAME; product = 'Veeam Backup & Replication'; tool = "VeeamAware $script:VAVersion" }
         details     = $Details
         report      = $Report
@@ -92,7 +92,7 @@ function Get-VAFingerprint {
 # ---- Builders ------------------------------------------------------------------------------------------
 
 function New-VASessionEvent {
-    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Summary, [switch]$Deferred)
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Summary, [switch]$Deferred, [switch]$WasStuck)
     $s = $Summary
     $severity = Get-VAResultSeverity $s.Result
     $problems = @($s.Tasks | Where-Object Result -notmatch '^Success')
@@ -141,7 +141,8 @@ function New-VASessionEvent {
     $mention = Get-VAMentionKind $s.Result
     # A success only "resolves" something when it clears a problem; a routine green run after a green run is just info.
     $recent = @(Get-VAProp $s 'Recent' @())
-    $clears = $severity -eq 'success' -and (-not [bool](Get-VAProp $s 'HistoryKnown' $false) -or ($recent.Count -gt 1 -and "$($recent[-2])" -notmatch '^Success'))
+    # A stuck alert shares the job's fingerprint, so this session's success resolves it too.
+    $clears = $severity -eq 'success' -and ($WasStuck -or -not [bool](Get-VAProp $s 'HistoryKnown' $false) -or ($recent.Count -gt 1 -and "$($recent[-2])" -notmatch '^Success'))
     $route = Get-VARoute -Config $Config -JobName "$($s.Name)" -SessionType "$($s.Type)" -Result "$($s.Result)"
     $extra = if ($mention -and $route.Mentions) { @(Get-VAProp $route.Mentions "on$mention" @()) | Where-Object { $_ } } else { @() }
     $evt = New-VAEvent -Kind session -Severity $severity -Status $s.Result -Title "$($s.Name): $($s.Result)" -Text $text -Markdown $md.ToString() `
@@ -159,13 +160,20 @@ function New-VAMalwareAlertEvent {
     $detected = Get-VAProp $e 'detectionTimeUtc' (Get-VAProp $e 'detectionTime' (Get-VAProp $e 'creationTime'))
     $detail = "$(Get-VAProp $e 'details' '')"
     $detectedAt = ConvertTo-VADate $detected
+    $shown = $e   # what the report is built from
+    if ([string]::IsNullOrWhiteSpace($machine)) {
+        # An empty name is rejected as a fingerprint key and report title, and the event would be retried forever.
+        $machine = 'Unknown machine'
+        $shown = ConvertTo-VAHashtable $e
+        $shown['machine'] = @{ displayName = $machine }
+    }
     $md = "VBR raised a **malware detection event** ($type) for **$machine** on $env:COMPUTERNAME.`n`n" +
     "- Severity: $(Get-VAProp $e 'severity' '—')`n- State: $(Get-VAProp $e 'state' '—')`n- Source: $(Get-VAProp $e 'source' (Get-VAProp $e 'engine' '—'))`n" +
     "- Detected: $(if ($detectedAt) { $detectedAt.ToString('u') } else { '—' })`n- Event ID: ``$(Get-VAProp $e 'id')```n`n$detail`n`n" +
     'Review it under Inventory → Malware Detection before restoring from affected restore points.'
     New-VAEvent -Kind malware -Severity critical -Status 'Malware' -Title "Malware detection: $machine ($type)" `
         -Text "Malware detection event ($type) for $machine. $detail" -Markdown $md -Fingerprint (Get-VAFingerprint 'malware' $machine) `
-        -OccurredAt $detected -Report (New-VAMalwareReport $e) -Mention Security `
+        -OccurredAt $detected -Report (New-VAMalwareReport $shown) -Mention Security `
         -Details ([ordered]@{ eventId = "$(Get-VAProp $e 'id')"; machine = $machine; type = "$(Get-VAProp $e 'type')"; severity = "$(Get-VAProp $e 'severity')"
             state = "$(Get-VAProp $e 'state')"; source = "$(Get-VAProp $e 'source')"; details = $detail; raw = $e })
 }

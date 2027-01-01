@@ -113,7 +113,7 @@ try {
         service    = {
             $svc = [pscustomobject]@{ Name = 'VeeamMountSvc'; DisplayName = 'Veeam Mount Service'; Status = 'Stopped'; StartType = 'Automatic' }
             $why = [pscustomobject]@{ Text = 'The Veeam Mount Service service terminated unexpectedly. It has done this 1 time(s).' }
-            New-VAServiceAlertEvent -Down @($svc) -New @($svc) -Since @{ VeeamMountSvc = $now.AddMinutes(-17).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } `
+            New-VAServiceAlertEvent -Down @($svc) -New @($svc) -Since @{ VeeamMountSvc = $now.AddMinutes(-17).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture) } `
                 -Reasons @{ VeeamMountSvc = $why } -Services @($svc) -Now $now
         }
         digest     = {

@@ -25,7 +25,7 @@ Initialize-VALog -Name 'preview' -Level $config.logging.level -RetentionDays $co
 Write-VAConfigWarnings
 
 $now = [datetimeoffset]::UtcNow
-$iso = { param($minutesAgo) $now.AddMinutes(-$minutesAgo).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }
+$iso = { param($minutesAgo) $now.AddMinutes(-$minutesAgo).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [cultureinfo]::InvariantCulture) }
 $svc = { param($n, $d, $st = 'Stopped') [pscustomobject]@{ Name = $n; DisplayName = $d; Status = $st; StartType = 'Automatic' } }
 $p9 = & $svc 'VeeamPl9Svc' 'Veeam Platform9 Service'
 $mount = & $svc 'VeeamMountSvc' 'Veeam Mount Service'

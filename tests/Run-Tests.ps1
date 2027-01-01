@@ -729,7 +729,7 @@ It 'explains a clash with the top-level Discord name' {
 # A session summary with job history, as Add-VASessionContext leaves it. -Prior is the earlier results, newest first; -Unknown = lookup failed.
 function New-HistSummary([string]$Result, [string[]]$Prior = @(), [switch]$Unknown) {
     $s = Get-VASessionSummary -Session (New-MockSession -Name 'Prod VMs' -Result $Result) -TaskSessions @(New-MockTask 'sql-01')
-    $hist = if ($Unknown) { $null } else { @($Prior | ForEach-Object { [pscustomobject]@{ id = [guid]::NewGuid().ToString(); result = $_; endTime = [datetimeoffset]::UtcNow.ToString('o') } }) }
+    $hist = if ($Unknown) { $null } else { @($Prior | ForEach-Object { [pscustomobject]@{ id = [guid]::NewGuid().ToString(); result = $_; endTime = [datetimeoffset]::UtcNow.AddDays(-1).ToString('o') } }) }
     Add-VAHistoryContext -Summary $s -History $hist | Out-Null
     $s
 }
@@ -952,6 +952,131 @@ It 'a Discord username Discord refuses is replaced, so alerts still post' {
     Assert-Eq (& $name '') 'VeeamAware'
 }
 
+It 'job history leaves out runs that finished after the session' {
+    $now = [datetimeoffset]::UtcNow
+    $run = { param($id, $r, $hoursAgo) [pscustomobject]@{ id = $id; result = $r; startTime = $now.AddHours(-$hoursAgo - 1); endTime = $now.AddHours(-$hoursAgo) } }
+    $at = { param($result, $hoursAgo) $x = Get-VASessionSummary -Session (New-MockSession -Result $result -MinutesAgo (60 * $hoursAgo) -Now $now); $x }
+    # An older success followed by a failure: not a recovery, and no negative "down" time.
+    $s = & $at 'Success' 10
+    Add-VAHistoryContext -Summary $s -History @((& $run 'later' 'Failed' 2), (& $run 'ok' 'Success' 30)) | Out-Null
+    Assert (-not $s.Recovered) 'later failure counted as the past'; Assert ($null -eq $s.DownFor) "DownFor $($s.DownFor)"
+    Assert-Eq ($s.Recent -join ',') 'Success,Success'
+    # An older failure followed by a success: last success is the one before it.
+    $s = & $at 'Failed' 10
+    Add-VAHistoryContext -Summary $s -History @((& $run 'later' 'Success' 2), (& $run 'ok' 'Success' 30), [pscustomobject]@{ id = 'nodate'; result = 'Failed' }) | Out-Null
+    Assert ($s.LastSuccess -lt $s.End) 'last success is later than the failure'
+    Assert-Eq $s.Recent.Count 3   # entries without an end time are kept
+    # A -Force send of an old session with only newer runs on record: history unknown.
+    $s = & $at 'Failed' 720
+    Add-VAHistoryContext -Summary $s -History @((& $run 'a' 'Success' 2), (& $run 'b' 'Failed' 30)) | Out-Null
+    Assert (-not $s.HistoryKnown) 'history should be unknown'; Assert-Eq @($s.Recent).Count 0; Assert-Eq $s.FailStreak 0
+    $e = New-VASessionEmbeds -Config $config -Summary $s
+    Assert (($e | ConvertTo-Json -Depth 10) -notmatch 'none in recent runs') 'card claims no earlier success'
+}
+It 'unreadable free space is unknown, not 0 GB, in every renderer' {
+    Set-VAStatePath (Join-Path $tmp 'nofree-state.json')
+    $info = Get-VARepositoryInfo ([pscustomobject]@{ id = 'nf'; name = 'NoFree'; capacityGB = 1000; freeGB = $null; isOnline = $true })
+    Assert-Eq $info.CapacityGB 1000; Assert ($null -eq $info.FreeGB); Assert ($null -eq $info.UsedGB); Assert ($null -eq $info.PercentFree)
+    Assert ($null -eq (Get-VARepositoryInfo ([pscustomobject]@{ id = 'm'; capacityGB = 1000 })).PercentFree) 'missing freeGB'
+    Assert-Eq (Get-VARepositoryLevel $info $config.watch.repositories) 'ok'
+    # Earlier readings must not turn an unknown free space into "full in ~0 days".
+    $state = @{ repositorySpace = @{ nf = @(foreach ($d in 1..5) { @{ d = "2026-01-0$d"; free = 500 - 50 * $d; cap = 1000 } }) } }
+    Add-VARepositoryTrendInfo -Infos @($info) -State $state
+    Assert ($null -eq $info.Trend) 'trend without a current free value'
+    $rep = New-VARepositoryReport -Info $info -Level 'ok' -PreviousLevel 'offline'
+    Assert-Eq $rep.note 'Free space not reported for this repository.'
+    $to = [datetimeoffset]::UtcNow
+    $digest = New-VADigestReport -Config $config -From $to.AddDays(-1) -To $to -Repositories @($info)
+    foreach ($r in $rep, $digest) {
+        ConvertTo-VADiscordEmbeds -Report $r | Out-Null
+        New-VATeamsPayload -Report $r | Out-Null
+        ConvertTo-VAPlainText -Report $r | Out-Null
+        New-VARepositoryAlertEvent -Info $info -Level 'offline' | Out-Null
+    }
+    Assert ((ConvertTo-VAPlainText -Report $digest) -match 'NoFree: capacity not reported') 'plain text'
+    Assert ((New-VATeamsPayload -Report $digest) -match 'NoFree\*\* · capacity not reported') 'teams'
+    Assert ((ConvertTo-VADiscordEmbeds -Report $digest | ConvertTo-Json -Depth 10) -match 'NoFree · capacity not reported') 'discord'
+}
+It 'a digest accepts $null for any of its lists' {
+    $to = [datetimeoffset]::UtcNow
+    $r = New-VADigestReport -Config $config -From $to.AddDays(-1) -To $to -AgentSummaries $null -OtherSessions $null -Repositories $null -MalwareEvents $null -HistorySessions $null
+    Assert-Eq $r.title 'No sessions ran'
+}
+It 'timestamps stay readable under other cultures' {
+    $saved = [cultureinfo]::CurrentCulture
+    try {
+        $at = [datetimeoffset]'2026-12-28T08:15:00+00:00'
+        foreach ($name in 'da-DK', 'fi-FI', 'th-TH') {
+            [cultureinfo]::CurrentCulture = [cultureinfo]::GetCultureInfo($name)
+            foreach ($text in (ConvertTo-VAIsoString $at), (ConvertTo-VAIsoString $at.UtcDateTime), (ConvertTo-VAIsoTime $at)) {
+                Assert ($text -ceq '2026-12-28T08:15:00Z') "$name wrote $text"
+                Assert ((ConvertTo-VADate $text) -eq $at) "$name can't read $text"
+            }
+        }
+        [cultureinfo]::CurrentCulture = [cultureinfo]::GetCultureInfo('da-DK')
+        Set-VAStatePath (Join-Path $tmp 'culture-state.json')
+        Update-VAState { param($s) $s.lastWatchUtc = [datetime]::new(2026, 12, 28, 8, 15, 0, [System.DateTimeKind]::Utc) } | Out-Null
+        Assert ((ConvertTo-VADate (Read-VAState).lastWatchUtc) -eq $at) 'state read back'
+        # A file already written with dots is still read.
+        Assert ((ConvertTo-VADate '2026-12-28T08.15.00Z') -eq $at) 'dotted timestamp'
+        # A reading with an unreadable date is skipped, not thrown on.
+        $state = @{ repositorySpace = @{ x = @(@{ d = 'garbage'; free = 1 }; foreach ($d in 1..3) { @{ d = "2026-01-0$d"; free = 500 - 50 * $d } }) } }
+        $tr = Get-VARepositoryTrend -Info ([pscustomobject]@{ Id = 'x'; CapacityGB = 1000; FreeGB = 350; PercentFree = 35 }) -State $state
+        Assert-Eq $tr.DaysToFull 7
+    }
+    finally { [cultureinfo]::CurrentCulture = $saved }
+}
+
+It 'timestamps and readings with another calendar''s year are ignored' {
+    foreach ($bad in '2569-12-28T08:15:00Z', '2200-01-01T00:00:00Z', '1900-12-31T00:00:00Z') { Assert ($null -eq (ConvertTo-VADate $bad)) "accepted $bad" }
+    Assert ($null -ne (ConvertTo-VADate '2199-12-31T00:00:00Z')) 'refused 2199'
+    $readings = @(foreach ($d in 1..3) { @{ d = "2026-01-0$d"; free = 500 - 50 * $d; cap = 1000 } }
+        foreach ($d in 1..35) { @{ d = ([datetime]'2026-01-01').AddDays($d).ToString('2569-MM-dd', [cultureinfo]::InvariantCulture); free = 900; cap = 1000 } }
+        @{ d = 'garbage'; free = 1; cap = 1000 })
+    $info = [pscustomobject]@{ Id = 'y'; CapacityGB = 1000; FreeGB = 350; PercentFree = 35 }
+    Assert-Eq (Get-VARepositoryTrend -Info $info -State @{ repositorySpace = @{ y = $readings } }).DaysToFull 7
+    Set-VAStatePath (Join-Path $tmp 'year-state.json')
+    Update-VAState { param($s) $s.repositorySpace['y'] = $readings } | Out-Null
+    Add-VARepositoryReadings -Infos @($info) -At ([datetimeoffset]'2026-01-04T12:00:00Z')
+    Assert-Eq ((Read-VAState).repositorySpace['y'] | ForEach-Object { $_['d'] }) '2026-01-01 2026-01-02 2026-01-03 2026-01-04'
+}
+It 'reading days, Teams and plain-text times ignore the culture' {
+    $saved = [cultureinfo]::CurrentCulture
+    try {
+        $at = [datetimeoffset]'2026-12-28T08:15:00+00:00'
+        foreach ($name in 'da-DK', 'th-TH') {
+            [cultureinfo]::CurrentCulture = [cultureinfo]::GetCultureInfo($name)
+            Assert-Eq (Format-VATeamsTime $at 't') '{{TIME(2026-12-28T08:15:00Z)}}'
+            Assert-Eq (Format-VAPart ([ordered]@{ time = '2026-12-28T08:15:00Z'; style = 't' })) '08:15 UTC'
+            Assert-Eq (Format-VAPart ([ordered]@{ time = '2026-12-28T08:15:00Z'; style = 'f' })) '2026-12-28 08:15 UTC'
+        }
+        # th-TH: the date-only format has no time separator, only the calendar differs.
+        Set-VAStatePath (Join-Path $tmp 'day-state.json')
+        Add-VARepositoryReadings -Infos @([pscustomobject]@{ Id = 'd'; CapacityGB = 1000; FreeGB = 350; PercentFree = 35 }) -At $at
+        Assert-Eq (Read-VAState).repositorySpace['d'][0]['d'] '2026-12-28'
+        # A day stored with a time comes back from JSON as a DateTime and is turned into a day again on load.
+        Update-VAState { param($s) $s.repositorySpace['t'] = @(@{ d = '2026-12-27T00:00:00'; free = 1; cap = 2 }) } | Out-Null
+        Assert-Eq (Read-VAState).repositorySpace['t'][0]['d'] '2026-12-27'
+    }
+    finally { [cultureinfo]::CurrentCulture = $saved }
+}
+It 'REST query dates ignore the culture' {
+    $saved = [cultureinfo]::CurrentCulture
+    try {
+        foreach ($name in 'da-DK', 'th-TH') {
+            [cultureinfo]::CurrentCulture = [cultureinfo]::GetCultureInfo($name)
+            $uri = & (Get-Module VeeamAware) {
+                function script:Invoke-RestMethod { param($Method, $Uri, $Headers, $TimeoutSec, [switch]$SkipCertificateCheck) $Uri }
+                $script:VARest = @{ Base = 'https://vbr:9419'; ExpiresUtc = [datetime]::MaxValue; ApiVersion = 'x'; AccessToken = 'x'; Config = @{ timeoutSeconds = 5; skipCertificateCheck = $false } }
+                try { Invoke-VARest -Path '/api/v1/sessions' -Query @{ endedAfterFilter = [datetimeoffset]'2026-12-28T08:15:00+00:00' } }
+                finally { $script:VARest = $null; Remove-Item function:script:Invoke-RestMethod }
+            }
+            Assert-Eq $uri 'https://vbr:9419/api/v1/sessions?endedAfterFilter=2026-12-28T08%3A15%3A00Z'
+        }
+    }
+    finally { [cultureinfo]::CurrentCulture = $saved }
+}
+
 Write-Host 'PowerShell data source'
 . (Join-Path $PSScriptRoot 'MockVeeam.ps1')
 & (Get-Module VeeamAware) {
@@ -1047,6 +1172,31 @@ It 'analyzer results get stable ids and a run signature' {
 It 'unsupported features are skipped quietly' {
     $x = Test-VARestOptional -What 'authorization events' { Get-VAAuthorizationEvents }
     Assert ($null -eq $x)
+}
+
+It 'unreadable free space from the cmdlets is $null, also through a scale-out extent' {
+    $savedRepo = ${function:global:Get-VBRBackupRepository}; $savedExtent = ${function:global:Get-VBRRepositoryExtent}
+    try {
+        $make = {
+            param($name, $total, $free)
+            $r = [pscustomobject]@{ Id = [guid]::NewGuid(); Name = $name; Type = 'WinLocal'; Box = [pscustomobject]@{ CachedTotalSpace = $total; CachedFreeSpace = $free } }
+            $r | Add-Member -MemberType ScriptMethod -Name GetContainer -Value { $this.Box } -PassThru
+        }
+        $plain = & $make 'plain' ([MockVeeam.DataSize]::new(100GB)) $null
+        $good = & $make 'e1' ([MockVeeam.DataSize]::new(100GB)) ([MockVeeam.DataSize]::new(40GB))
+        $bad = & $make 'e2' ([MockVeeam.DataSize]::new(100GB)) $null
+        $none = & $make 'e3' $null $null
+        ${function:global:Get-VBRBackupRepository} = { [CmdletBinding()] param([switch]$ScaleOut)
+            if ($ScaleOut) { 'sobr-bad', 'sobr-ok' | ForEach-Object { [pscustomobject]@{ Id = [guid]::NewGuid(); Name = $_ } } } else { $plain } }.GetNewClosure()
+        ${function:global:Get-VBRRepositoryExtent} = { [CmdletBinding()] param($Repository)
+            $members = if ($Repository.Name -eq 'sobr-bad') { $bad, $good } else { $good, $none }
+            foreach ($m in $members) { [pscustomobject]@{ Repository = $m } } }.GetNewClosure()
+        $r = @{}; foreach ($x in @(Get-VARepositoryStates)) { $r[$x.name] = $x }
+        Assert ($null -eq $r['plain'].freeGB) "plain free $($r['plain'].freeGB)"; Assert-Eq $r['plain'].capacityGB 100
+        Assert ($null -eq $r['sobr-bad'].freeGB) "scale-out free $($r['sobr-bad'].freeGB)"; Assert-Eq $r['sobr-bad'].capacityGB 200
+        Assert-Eq $r['sobr-ok'].freeGB 40; Assert-Eq $r['sobr-ok'].capacityGB 100   # an extent with no total stays skipped
+    }
+    finally { ${function:global:Get-VBRBackupRepository} = $savedRepo; ${function:global:Get-VBRRepositoryExtent} = $savedExtent }
 }
 
 Write-Host 'Installer target setup'
@@ -1870,6 +2020,360 @@ It 'invalid wildcard patterns and refused Discord names in the config are warnin
         Assert (@($w | Where-Object { $_.StartsWith($want) }).Count -eq 1) "missing warning '$want' in: $($w -join '; ')"
     }
     Assert (-not @($w | Where-Object { $_.Contains("Repo [old]") -or $_.Contains("'fine'") }).Count) 'valid patterns and names are not flagged'
+}
+
+Write-Host 'Delivery outages, stuck resolution, culture and entry scripts'
+Import-Module (Join-Path $root 'src\VeeamAware.psm1') -Force
+Set-VAStatePath (Join-Path $tmp 'outage-state.json')
+
+function New-OutageConfig([string[]]$Names) {
+    $c = New-MockConfig; $c.discord.webhookUrl = ''
+    $c.targets = @($Names | ForEach-Object { [pscustomobject]@{ type = $_; name = $_ } })
+    $c
+}
+$script:attempts = @{}
+$script:flakyMode = 'outage'
+Register-VATargetType -Type flaky -Send {
+    param($Target, $Event, $Context)
+    $script:attempts['flaky'] = 1 + $script:attempts['flaky']
+    if ($script:flakyMode -eq 'ok') { return }
+    $ex = [System.Exception]::new($script:flakyMode)
+    if ($script:flakyMode -eq 'outage') { $ex.Data['Outage'] = $true }
+    throw $ex
+}
+Register-VATargetType -Type steady -Send { param($Target, $Event, $Context) $script:attempts['steady'] = 1 + $script:attempts['steady'] }
+$anEvent = New-VAEvent -Kind test -Severity critical -Title 'outage test'
+
+It 'Send-VAEvent -Outages: skips a target after two outages; the healthy one still gets everything' {
+    $c = New-OutageConfig 'flaky', 'steady'; $o = @{}; $script:attempts = @{}; $script:flakyMode = 'outage'
+    1..4 | ForEach-Object { Assert-Eq (Send-VAEvent -Config $c -Event $anEvent -Outages $o) 1 }
+    Assert-Eq $script:attempts['flaky'] 2
+    Assert-Eq $script:attempts['steady'] 4
+    $only = New-OutageConfig 'flaky'
+    $why = try { Send-VAEvent -Config $only -Event $anEvent -Outages $o; '' } catch { $_.Exception.Message }
+    Assert-Eq $why 'All targets failed: flaky: skipped, unreachable earlier in this run'
+    Assert-Eq $script:attempts['flaky'] 2
+}
+It 'Send-VAEvent -Outages: a rejection does not count, and a success resets the count' {
+    $c = New-OutageConfig 'flaky', 'steady'; $o = @{}; $script:attempts = @{}
+    foreach ($mode in 'rejected 400', 'rejected 400', 'rejected 400', 'outage', 'ok', 'outage', 'rejected 400', 'outage', 'ok') {
+        $script:flakyMode = $mode
+        $null = Send-VAEvent -Config $c -Event $anEvent -Outages $o
+    }
+    Assert-Eq $script:attempts['flaky'] 9
+    Assert-Eq $o['flaky'] 0
+}
+It 'Send-VAEvent without -Outages tries every target every time' {
+    $c = New-OutageConfig 'flaky', 'steady'; $script:attempts = @{}; $script:flakyMode = 'outage'
+    1..4 | ForEach-Object { $null = Send-VAEvent -Config $c -Event $anEvent }
+    Assert-Eq $script:attempts['flaky'] 4
+}
+
+# Stand-ins inside the module, so no request leaves the machine and no retry waits.
+$setFakeWeb = {
+    param([int]$Code)
+    & (Get-Module VeeamAware) {
+        param($Code)
+        $script:fakeCode = $Code
+        function script:Invoke-WebRequest {
+            if (-not $script:fakeCode) { throw 'connection refused' }
+            [pscustomobject]@{ StatusCode = $script:fakeCode; Content = '{}'; Headers = @{} }
+        }
+        function script:Start-Sleep { }
+    } $Code
+}
+$clearFakeWeb = { & (Get-Module VeeamAware) { Remove-Item function:Invoke-WebRequest, function:Start-Sleep -ErrorAction SilentlyContinue } }
+function Get-SendError([scriptblock]$Send) { try { & $Send; $null } catch { $_.Exception } }
+
+It 'outage marks: set for no response, 429 and 5xx, not for other 4xx' {
+    try {
+        foreach ($case in @(@(0, $true), @(429, $true), @(500, $true), @(503, $true), @(400, $false), @(404, $false))) {
+            & $setFakeWeb $case[0]
+            $ex = Get-SendError { Invoke-VAHttpJson -Method POST -Uri 'https://example.invalid/x' -Body '{}' -Attempts 1 }
+            Assert ($null -ne $ex) "no error for $($case[0])"
+            Assert-Eq ([bool]$ex.Data['Outage']) $case[1]
+        }
+        foreach ($case in @(@(0, $true), @(429, $true), @(502, $true), @(400, $false))) {
+            & $setFakeWeb $case[0]
+            $ex = Get-SendError { Send-VADiscordRaw -Uri 'https://example.invalid/x' -Json '{}' }
+            Assert ($null -ne $ex) "no Discord error for $($case[0])"
+            Assert-Eq ([bool]$ex.Data['Outage']) $case[1]
+        }
+    }
+    finally { & $clearFakeWeb }
+}
+It 'outage marks survive a target type and reach Send-VAEvent (Discord and webhook)' {
+    $c = New-MockConfig
+    $c.targets = @([pscustomobject]@{ type = 'webhook'; name = 'hook'; url = 'https://example.invalid/h' })
+    $evt = New-VASessionEvent -Config $c -Summary (Get-VASessionSummary -Session (New-MockSession -Result 'Failed') -TaskSessions @() -Log @())
+    $o = @{}
+    try {
+        & $setFakeWeb 0
+        $null = Get-SendError { Send-VAEvent -Config $c -Event $evt -Outages $o }
+    }
+    finally { & $clearFakeWeb }
+    Assert-Eq $o['discord'] 1
+    Assert-Eq $o['hook'] 1
+}
+
+It 'a malware event with an empty machine name is still built' {
+    $m = [pscustomobject]@{ id = 'm-empty'; type = 'YaraScan'; machine = [pscustomobject]@{ displayName = '' }; detectionTimeUtc = '2026-11-06T10:00:00Z' }
+    $e = New-VAMalwareAlertEvent $m
+    Assert-Eq $e.details.machine 'Unknown machine'
+    Assert-Eq $e.report.title 'Unknown machine'
+    Assert ($e.fingerprint -like '*/malware/unknown machine') $e.fingerprint
+    Assert-Eq $m.machine.displayName ''
+}
+
+It 'a success after a stuck alert resolves it; a failure does not' {
+    $c = New-MockConfig
+    $make = {
+        param($Result, [switch]$WasStuck)
+        $s = Get-VASessionSummary -Session (New-MockSession -Result $Result) -TaskSessions @() -Log @()
+        $s | Add-Member -NotePropertyName HistoryKnown -NotePropertyValue $true -Force
+        $s | Add-Member -NotePropertyName Recent -NotePropertyValue @('Success', $Result) -Force
+        (New-VASessionEvent -Config $c -Summary $s -WasStuck:$WasStuck).resolved
+    }
+    Assert-Eq (& $make 'Success') $false
+    Assert-Eq (& $make 'Success' -WasStuck) $true
+    Assert-Eq (& $make 'Failed' -WasStuck) $false
+    Assert-Eq (& $make 'Warning' -WasStuck) $false
+}
+It 'stuckSent outlives the session, holds 200 ids, and is read back from state' {
+    $c = (New-MockConfig).watch.health.sessions
+    $h = New-VAHealthState
+    $null = Update-VAStuckSessions $c @(New-RunSession 'gone' 13) $h $t0
+    $null = Update-VAStuckSessions $c @() $h $t0.AddMinutes(5)
+    Assert-Eq $h.stuckAlerted.Count 0
+    Assert-Eq (@($h.stuckSent) -join ',') 'gone'
+    Assert (Test-VAStuckAlerted -State @{ health = $h } -SessionId 'gone')
+    Assert (-not (Test-VAStuckAlerted -State @{ health = $h } -SessionId 'other'))
+    Assert (Test-VAStuckAlerted -State @{ health = @{ stuckAlerted = @('old') } } -SessionId 'old') 'an alert from an earlier version counts'
+    $h.stuckSent = @(1..200 | ForEach-Object { "s$_" })
+    $null = Update-VAStuckSessions $c @(New-RunSession 'newest' 13) $h $t0
+    Assert-Eq $h.stuckSent.Count 200
+    Assert-Eq $h.stuckSent[-1] 'newest'
+    Assert-Eq @((ConvertTo-VAHealthState @{ stuckSent = 'one' }).stuckSent).Count 1
+}
+
+It 'timestamps stay readable under da-DK and th-TH' {
+    $was = [cultureinfo]::CurrentCulture
+    try {
+        foreach ($name in 'da-DK', 'th-TH') {
+            [cultureinfo]::CurrentCulture = [cultureinfo]::new($name)
+            Assert-Eq (Get-VAIso ([datetimeoffset]::new(2026, 11, 6, 10, 5, 9, [timespan]::Zero))) '2026-11-06T10:05:09Z'
+            $e = New-VAEvent -Kind test -Severity info -Title 't' -OccurredAt '2026-11-06T10:05:09Z'
+            Assert-Eq $e.occurredAt '2026-11-06T10:05:09Z'
+            Assert-Eq (New-VAEmbed -Title 't' -Timestamp '2026-11-06T10:05:09Z').timestamp '2026-11-06T10:05:09Z'
+        }
+    }
+    finally { [cultureinfo]::CurrentCulture = $was }
+}
+
+# ---- The real entry scripts, in a copy of the install with a fake VBR and a fake target ----------------------
+$e2e = Join-Path $tmp 'e2e'
+New-Item -ItemType Directory (Join-Path $e2e 'plugins\targets'), (Join-Path $e2e 'config') -Force | Out-Null
+Copy-Item (Join-Path $root '*.ps1') $e2e
+foreach ($d in 'src', 'assets') { Copy-Item (Join-Path $root $d) $e2e -Recurse }
+@'
+# Test stand-in: a VBR made of mock.json, and a target that writes to sent.txt.
+function script:Get-Mock($Name) { $p = (Get-Content -Raw (Join-Path $script:VARoot 'mock.json') | ConvertFrom-Json).PSObject.Properties[$Name]; if ($p) { @($p.Value) } }
+function Connect-VASource { param($Config, $Credential) $script:VASource = 'mock' }
+function Disconnect-VASource { }
+function Get-VASessions { param([datetimeoffset]$EndedAfter, [datetimeoffset]$DetailAfter) Get-Mock sessions }
+function Get-VASession { param($Id) Get-Mock sessions | Where-Object { $_.id -eq $Id } }
+function Get-VATaskSessions { param($SessionId) }
+function Get-VASessionLog { param($SessionId) }
+function Get-VAJobHistory { param($JobId, $Count) Get-Mock history }
+function Get-VAJobRepositoryId { param($JobId) '' }
+function Get-VARepositoryStates { Get-Mock repos }
+function Get-VAMalwareEvents { Get-Mock malware }
+function Get-VAAuthorizationEvents { Get-Mock auth }
+function Get-VAAnalyzerLastRun { }
+function Get-VAAnalyzerBestPractices { }
+function Get-VAServiceSnapshot { param($Settings) }
+function Get-VAUpgradeSignals { param($Settings) [pscustomobject]@{ Installers = @(); MsiInProgress = $false; MsiService = $false; Version = '13.0.1' } }
+Register-VATargetType -Type fake -Send {
+    param($Target, $Event, $Context)
+    if (Get-Mock down) {
+        [IO.File]::AppendAllText((Join-Path $Context.Root 'sent.txt'), "tried|$($Event.title)`n")
+        $ex = [System.Exception]::new('no response'); $ex.Data['Outage'] = $true; throw $ex
+    }
+    foreach ($bad in @(Get-Mock reject)) { if ($Event.title -like $bad) { throw 'returned 400: bad message' } }
+    [IO.File]::AppendAllText((Join-Path $Context.Root 'sent.txt'), "$($Event.kind)|$($Event.resolved)|$($Event.title)`n")
+}
+'@ | Set-Content (Join-Path $e2e 'plugins\targets\zz-test.ps1')
+
+function New-RunMock([string]$Name, [string]$Result = 'Success', [int]$MinutesAgo = 5) { New-MockSession -Name $Name -Result $Result -MinutesAgo $MinutesAgo }
+function Set-Sandbox($Mock, $State = @{}, $Target = @{}, $Watch = @{ health = @{ enabled = $false } }) {
+    Remove-Item (Join-Path $e2e 'state'), (Join-Path $e2e 'logs'), (Join-Path $e2e 'sent.txt') -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory (Join-Path $e2e 'state') | Out-Null
+    $now = [datetimeoffset]::UtcNow
+    $s = @{ lastWatchUtc = $now.AddMinutes(-30).ToString('o'); sessionsSeenUtc = $now.AddMinutes(-30).ToString('o'); digests = @{ daily = $now.ToString('o') } }
+    foreach ($k in $State.Keys) { $s[$k] = $State[$k] }
+    $t = @{ type = 'fake'; name = 'main' }; foreach ($k in $Target.Keys) { $t[$k] = $Target[$k] }
+    @{ discord = @{ webhookUrl = '' }; targets = @($t); update = @{ notify = $false }; watch = $Watch
+        digests = @(@{ name = 'daily'; schedule = @{ every = 'day'; at = '00:00' }; sections = @('jobs'); targets = @('main') }) } |
+        ConvertTo-Json -Depth 9 | Set-Content (Join-Path $e2e 'config\config.json')
+    $Mock | ConvertTo-Json -Depth 9 | Set-Content (Join-Path $e2e 'mock.json')
+    $s | ConvertTo-Json -Depth 9 | Set-Content (Join-Path $e2e 'state\state.json')
+}
+function Invoke-Sandbox([string]$Script, [string[]]$Arguments = @()) {
+    $script:output = (& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -File (Join-Path $e2e $Script) @Arguments 2>&1) -join "`n"
+    $LASTEXITCODE
+}
+function Get-Sent { @(Get-Content (Join-Path $e2e 'sent.txt') -ErrorAction SilentlyContinue) }
+function Get-SandboxState { Get-Content -Raw (Join-Path $e2e 'state\state.json') | ConvertFrom-Json -AsHashtable }
+$twoDaysAgo = [datetimeoffset]::UtcNow.AddDays(-2).ToString('o')
+
+It 'digest script: a digest without a repositories section is sent and its marker moves' {
+    Set-Sandbox @{ sessions = @(New-RunMock 'Nightly') } @{ digests = @{ daily = $twoDaysAgo } }
+    $code = Invoke-Sandbox 'Invoke-VeeamAwareDigest.ps1' '-Scheduled'
+    Assert ($code -eq 0) "exit $code`: $output"
+    Assert (@(Get-Sent | Where-Object { $_ -like 'digest|*' }).Count -eq 1) "not sent: $output"
+    Assert (([datetimeoffset](Get-SandboxState).digests.daily) -gt [datetimeoffset]::UtcNow.AddHours(-1)) 'marker did not move'
+}
+It 'watcher: a first session that always fails with 400 does not hold back the later ones' {
+    Set-Sandbox @{ sessions = @((New-RunMock 'Poison' 'Success' 20), (New-RunMock 'Second' 'Success' 15), (New-RunMock 'Third' 'Failed' 10)); reject = @('Poison*') }
+    $code = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert ($code -eq 1) "exit $code`: $output"
+    Assert-Eq ((Get-Sent | ForEach-Object { ($_ -split '\|')[2] }) -join ',') 'Second: Success,Third: Failed'
+    Assert-Eq @((Get-SandboxState).notifiedSessions).Count 2
+}
+It 'watcher: stops trying sessions once every target has been unreachable twice' {
+    Set-Sandbox @{ sessions = @((New-RunMock 'One' 'Success' 20), (New-RunMock 'Two' 'Success' 15), (New-RunMock 'Three' 'Success' 10), (New-RunMock 'Four' 'Success' 5)); down = $true }
+    $code = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert ($code -eq 1) "exit $code`: $output"
+    Assert-Eq (Get-Sent).Count 2
+    Assert (@([regex]::Matches($output, 'Session \S+ not sent')).Count -eq 2) $output
+    Assert-Eq @((Get-SandboxState).notifiedSessions).Count 0
+}
+It 'watcher: a failing four-eyes request does not stop the later ones or the digests' {
+    $auth = @([pscustomobject]@{ id = 'a1'; name = 'Delete backup'; state = 'Pending' }, [pscustomobject]@{ id = 'a2'; name = 'Remove repository'; state = 'Pending' })
+    Set-Sandbox @{ auth = $auth; reject = @('*Delete backup') } @{ digests = @{ daily = $twoDaysAgo } }
+    $code = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert ($code -eq 1) "exit $code`: $output"
+    Assert (@(Get-Sent | Where-Object { $_ -like '*Remove repository' }).Count -eq 1) "second request not sent: $output"
+    Assert (@(Get-Sent | Where-Object { $_ -like 'digest|*' }).Count -eq 1) "digest not sent: $output"
+    Assert-Eq (@((Get-SandboxState).seenAuthEvents) -join ',') 'a2'
+}
+It 'watcher: unreadable repository space is not a recovery' {
+    $repo = New-MockRepo 'Main' 0 0
+    Set-Sandbox @{ repos = @($repo) } @{ repositoryLevels = @{ "$($repo.id)" = 'critical' } }
+    $code = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert ($code -eq 0) "exit $code`: $output"
+    Assert-Eq (Get-Sent).Count 0
+    Assert-Eq (Get-SandboxState).repositoryLevels["$($repo.id)"] 'critical'
+}
+It 'watcher: an unreadable last-read time is warned about, not fatal' {
+    Set-Sandbox @{ sessions = @(New-RunMock 'Nightly') } @{ sessionsSeenUtc = 'not a date' }
+    $code = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert ($code -eq 0) "exit $code`: $output"
+    Assert-Eq (Get-Sent).Count 1
+}
+
+# A green run before this one, so that only the stuck alert can make a success "resolve" something.
+$greenBefore = @([pscustomobject]@{ id = 'earlier'; result = 'Success'; endTime = [datetimeoffset]::UtcNow.AddDays(-1).ToString('o') })
+$stuckWatch = @{ health = @{ services = @{ enabled = $false } } }
+$running = New-MockSession -Name 'Long job'
+$running.state = 'Working'; $running.endTime = $null; $running.creationTime = [datetimeoffset]::UtcNow.AddHours(-13).ToString('o')
+It 'watcher: a stuck alert that cannot be sent is not recorded as sent' {
+    Set-Sandbox @{ sessions = @($running); reject = @('*appears stuck') } -Watch $stuckWatch
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    $h = (Get-SandboxState).health
+    Assert ($output -like '*Health alert not delivered*') $output
+    Assert-Eq @($h.stuckSent).Count 0
+    Assert-Eq @($h.stuckAlerted).Count 0
+}
+It 'watcher: the success of a session reported stuck resolves it, even to a critical-only target' {
+    Set-Sandbox @{ sessions = @($running) } -Target @{ minSeverity = 'critical'; kinds = @('session', 'health') } -Watch $stuckWatch
+    $stuck = @{ sessions = @{ $running.id = @{ p = '100||'; at = [datetimeoffset]::UtcNow.ToString('o') } } }
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert-Eq (@((Get-SandboxState).health.stuckSent) -join ',') $running.id
+    $done = New-RunMock 'Long job'; $done.id = $running.id
+    @{ sessions = @($done); history = $greenBefore } | ConvertTo-Json -Depth 9 | Set-Content (Join-Path $e2e 'mock.json')
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert (@(Get-Sent | Where-Object { $_ -eq 'session|True|Long job: Success' }).Count -eq 1) "got: $(Get-Sent); $output"
+}
+It 'post-job worker: the success of a session reported stuck resolves it' {
+    $done = New-RunMock 'Long job'
+    Set-Sandbox @{ sessions = @($done); history = $greenBefore } @{ health = @{ stuckSent = @($done.id) } } -Target @{ minSeverity = 'critical' }
+    $code = Invoke-Sandbox 'Invoke-VeeamAwareSession.ps1' '-SessionId', $done.id
+    Assert ($code -eq 0) "exit $code`: $output"
+    Assert-Eq (Get-Sent) 'session|True|Long job: Success'
+}
+
+It 'hook: starts the worker although the parent process lookup fails' {
+    $hook = Join-Path $e2e 'VeeamAware.ps1'
+    $cmd = "function Get-CimInstance { throw 'WMI is broken' }; function Start-Process { Write-Host 'WORKER'; @{ Id = 1 } }; & '$hook' -JobId 11111111-2222-3333-4444-555555555555"
+    $out = (& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -Command $cmd 2>&1) -join "`n"
+    Assert ($out -like '*WORKER*') "worker not started: $out $(Get-Content (Join-Path $e2e 'logs\hook-*.log') -ErrorAction SilentlyContinue)"
+}
+
+It 'register -Overwrite: your script is on disk before the job is changed' {
+    # Run without the administrator and Veeam module requirements, against a fake job that cannot be changed.
+    $text = (Get-Content -Raw (Join-Path $root 'Register-VeeamAwareJob.ps1')) -replace '(?m)^#Requires.*$' -replace '(?m)^Import-Module Veeam.*$'
+    $script2 = Join-Path $e2e 'register-under-test.ps1'
+    Set-Content $script2 $text
+    $fakes = @'
+function Connect-VBRServer { }
+function Get-VBRJob { [pscustomobject]@{ Id = [guid]'11111111-2222-3333-4444-555555555555'; Name = 'Prod'; JobType = 'Backup' } }
+function Get-VBRJobOptions { [pscustomobject]@{ JobScriptCommand = [pscustomobject]@{ PostScriptEnabled = $true; PostScriptCommandLine = 'C:\mine.cmd' } } }
+function Set-VBRJobOptions { $f = Join-Path $PWD 'state\replaced-post-job-scripts.json'; Write-Host "ONDISK=$((Test-Path $f) -and (Get-Content -Raw $f) -like '*mine.cmd*')"; throw 'interrupted' }
+'@
+    Remove-Item (Join-Path $e2e 'state') -Recurse -Force -ErrorAction SilentlyContinue
+    $run = { param($switches) (& (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -Command "Set-Location '$e2e'; $fakes; try { & '$script2' -Overwrite $switches } catch { }" 2>&1) -join "`n" }
+    $null = & $run ''
+    Assert (-not (Test-Path (Join-Path $e2e 'state'))) 'a review run wrote something'
+    $out = & $run '-Apply'
+    Assert ($out -like '*ONDISK=True*') $out
+}
+
+It 'stored times in another calendar read as not set, and the health checks carry on' {
+    $hs = (New-MockConfig).watch.health
+    $down = @([pscustomobject]@{ Name = 'VeeamBackupSvc'; DisplayName = 'Veeam Backup Service'; Status = 'Stopped'; StartType = 'Automatic' })
+    $timing = Get-VAHealthTiming $hs 'services'
+    foreach ($bad in '2569-11-06T10:00:00Z', '1448-05-26T10:00:00Z') {
+        $h = ConvertTo-VAHealthState @{ serviceDownSince = @{ VeeamBackupSvc = $bad } }
+        $null = Update-VAServiceHealth -Settings $hs.services -Services $down -Health $h -Now $t0 -Timing $timing
+        $r = Update-VAServiceHealth -Settings $hs.services -Services $down -Health $h -Now $t0.AddMinutes($timing.FirstAlertAfter + 1) -Timing $timing
+        Assert-Eq $r.Events.Count 1
+
+        $h = ConvertTo-VAHealthState @{ servicesAlerted = @('VeeamBackupSvc'); servicesAlertedAt = $bad; servicesUpSince = $bad; servicesOutageSince = $bad }
+        $up = @([pscustomobject]@{ Name = 'VeeamBackupSvc'; DisplayName = 'Veeam Backup Service'; Status = 'Running'; StartType = 'Automatic' })
+        $null = Update-VAServiceHealth -Settings $hs.services -Services $up -Health $h -Now $t0 -Timing $timing
+        Assert-Eq $h.servicesUpSince (Get-VAIso $t0)
+        $null = Update-VAServiceHealth -Settings $hs.services -Services $up -Health $h -Now $t0.AddMinutes($timing.BackUpFor + 1) -Timing $timing
+        Assert-Eq @($h.servicesAlerted).Count 0
+
+        $h = ConvertTo-VAHealthState @{ servicesAlerted = @('VeeamBackupSvc'); servicesAlertedAt = $bad; serviceDownSince = @{ VeeamBackupSvc = $bad } }
+        $null = Update-VAServiceHealth -Settings $hs.services -Services $down -Health $h -Now $t0 -Timing $timing
+        Assert-Eq $h.servicesAlertedAt (Get-VAIso $t0)
+        $r = Update-VAServiceHealth -Settings $hs.services -Services $down -Health $h -Now $t0.AddMinutes($timing.RepeatEvery + 1) -Timing $timing
+        Assert-Eq $r.Events.Count 1
+
+        $s = New-RunSession 'stall' 0.5 -Pct 55
+        $h = ConvertTo-VAHealthState @{ sessionProgress = @{ stall = @{ p = (Get-VASessionProgressSignature $s); at = $bad; ra = $bad } } }
+        Assert-Eq (Update-VAStuckSessions $hs.sessions @($s) $h $t0).Events.Count 0
+        Assert-Eq $h.sessionProgress['stall']['at'] (Get-VAIso $t0)
+
+        $h = ConvertTo-VAHealthState @{ upgradeSince = $bad }
+        $sig = [pscustomobject]@{ Installers = @('Setup.exe (1)'); MsiInProgress = $false; MsiService = $false; Version = '13.0.1' }
+        Assert (Update-VAQuietState -Settings $hs -Signals $sig -Health $h -Now $t0 -ServicesDown $false).Upgrading
+        Assert-Eq $h.upgradeSince (Get-VAIso $t0)
+    }
+}
+It 'watcher: a healthy digest-only target does not keep the session loop going' {
+    Set-Sandbox @{ sessions = @((New-RunMock 'One' 'Success' 20), (New-RunMock 'Two' 'Success' 15), (New-RunMock 'Three' 'Success' 10), (New-RunMock 'Four' 'Success' 5)); down = $true }
+    $p = Join-Path $e2e 'config\config.json'
+    $c = Get-Content -Raw $p | ConvertFrom-Json
+    $c.targets = @($c.targets) + [pscustomobject]@{ type = 'fake'; name = 'digests'; kinds = @('digest') }
+    $c | ConvertTo-Json -Depth 9 | Set-Content $p
+    $code = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert ($code -eq 1) "exit $code`: $output"
+    Assert-Eq (Get-Sent).Count 2
+    Assert (@([regex]::Matches($output, 'Session \S+ not sent')).Count -eq 2) $output
+    Assert-Eq @((Get-SandboxState).notifiedSessions).Count 0
 }
 
 Write-Host 'Updates'

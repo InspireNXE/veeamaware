@@ -89,7 +89,11 @@ try {
         $summary = Get-VASessionSummary -Session $session -TaskSessions $tasks -Log $log
         # Job history / repository space for the report; skipped when it only goes to the digest.
         if (-not ($deferred -and -not $Force)) { $summary = Add-VASessionContext -Summary $summary }
-        $evt = New-VASessionEvent -Config $config -Summary $summary -Deferred:($deferred -and -not $Force)
+        # Only decides whether a success also clears a stuck alert, so an unreadable state must not stop the report.
+        $wasStuck = $false
+        try { $wasStuck = Test-VAStuckAlerted -State (Read-VAState) -SessionId $SessionId }
+        catch { Write-VALog "Could not check for a stuck alert: $($_.Exception.Message)" -Level Warning }
+        $evt = New-VASessionEvent -Config $config -Summary $summary -Deferred:($deferred -and -not $Force) -WasStuck:$wasStuck
         $sent = Send-VAEvent -Config $config -Event $evt -OnlyTargets $Target -WhatIf:$WhatIf
         Write-VALog "Session $SessionId delivered to $sent target(s)$(if ($deferred -and -not $Force) { ' (routed to the digest)' })"
     }

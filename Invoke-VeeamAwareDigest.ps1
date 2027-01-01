@@ -126,7 +126,8 @@ try {
                     })
                 $dv = $violations
             }
-            $shownOther = if (& $wantsSection $d 'jobs') { $otherSessions } else { @() }
+            # @( ) around the if: an empty $( ) is $null, which StrictMode turns into an error in New-VADigestReport.
+            $shownOther = @(if (& $wantsSection $d 'jobs') { $otherSessions })
             $prevDv = if ($state.digestAnalyzer.Contains($run.Name)) { [int]$state.digestAnalyzer[$run.Name] } else { -1 }
             # "Empty" means nothing at all to say: no sessions, no malware, no repository low or offline, and no
             # change in the analyzer's findings.
@@ -141,7 +142,7 @@ try {
             }
             else {
                 $report = New-VADigestReport -Config $config -Digest $d -From $run.From -To $run.To -AgentSummaries $agentSummaries `
-                    -OtherSessions $shownOther -Repositories $(if (& $wantsSection $d 'repositories') { $repos } else { @() }) `
+                    -OtherSessions $shownOther -Repositories @(if (& $wantsSection $d 'repositories') { $repos }) `
                     -MalwareEvents $malware -AnalyzerViolations $dv -HistorySessions $historySessions -HistoryDays $historyDays `
                     -PreviousAnalyzerViolations $prevDv
                 if ($null -eq $updateNote) {

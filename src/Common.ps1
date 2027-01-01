@@ -16,7 +16,7 @@ function Initialize-VALog {
     )
     if (-not (Test-Path $Directory)) { New-Item -ItemType Directory -Path $Directory -Force | Out-Null }
     $script:VALogLevel = if ($script:VALevels.ContainsKey($Level)) { $Level } else { 'Info' }
-    $script:VALogFile = Join-Path $Directory ('{0}-{1:yyyyMMdd}.log' -f $Name, (Get-Date))
+    $script:VALogFile = Join-Path $Directory ([string]::Format([cultureinfo]::InvariantCulture, '{0}-{1:yyyyMMdd}.log', $Name, (Get-Date)))
     if ($RetentionDays -gt 0) {
         $cutoff = (Get-Date).AddDays(-$RetentionDays)
         Get-ChildItem -Path $Directory -Filter '*.log' -File -ErrorAction SilentlyContinue |
@@ -31,7 +31,7 @@ function Write-VALog {
         [ValidateSet('Debug', 'Info', 'Warning', 'Error')][string]$Level = 'Info'
     )
     if ($script:VALevels[$Level] -lt $script:VALevels[$script:VALogLevel]) { return }
-    $line = '{0:yyyy-MM-dd HH:mm:ss.fff} [{1,-7}] [{2}] {3}' -f (Get-Date), $Level, $PID, $Message
+    $line = [string]::Format([cultureinfo]::InvariantCulture, '{0:yyyy-MM-dd HH:mm:ss.fff} [{1,-7}] [{2}] {3}', @((Get-Date), $Level, $PID, $Message))
     if ($script:VALogFile) {
         # Several workers can write the same daily file at once; retry briefly on sharing violations.
         for ($i = 0; $i -lt 5; $i++) {
@@ -64,16 +64,29 @@ function Get-VAProp {
     return $current
 }
 
+function Test-VAYear {
+    <#
+    Is a stored year believable? Not the 0001-01-01 style defaults, and not another calendar's year: a timestamp saved
+    under th-TH reads as 2569, which would leave a digest never due again and quietUntil silencing health alerts for good.
+    #>
+    param([int]$Year)
+    $Year -gt 1900 -and $Year -lt 2200
+}
+
 function ConvertTo-VADate {
-    <# Parses REST timestamps; returns $null for empty/default (0001-01-01) values. #>
+    <# Parses REST and state timestamps; returns $null for empty values and implausible years (see Test-VAYear). #>
     param([AllowNull()]$Value)
     if ($null -eq $Value -or "$Value" -eq '') { return $null }
     $dto = [datetimeoffset]::MinValue
     if ($Value -is [datetime]) { $dto = [datetimeoffset]$Value }
     elseif ($Value -is [datetimeoffset]) { $dto = $Value }
-    elseif (-not [datetimeoffset]::TryParse("$Value", [cultureinfo]::InvariantCulture,
-            [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dto)) { return $null }
-    if ($dto.Year -le 1900) { return $null }
+    else {
+        # Earlier builds wrote state under cultures whose time separator is '.' (da-DK, fi-FI): "08.15.00Z".
+        $text = "$Value" -replace '^(\d{4}-\d{2}-\d{2}T\d{2})\.(\d{2})\.(\d{2}Z)$', '$1:$2:$3'
+        if (-not [datetimeoffset]::TryParse($text, [cultureinfo]::InvariantCulture,
+                [System.Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dto)) { return $null }
+    }
+    if (-not (Test-VAYear $dto.Year)) { return $null }
     return $dto.ToUniversalTime()
 }
 
