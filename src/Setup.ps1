@@ -387,12 +387,16 @@ function Write-VAOption([string]$Key, [string]$Text, [string]$Note, [switch]$Cur
     if ($Current) { Write-Host '  (current)' -NoNewline -ForegroundColor Green }
     Write-Host ''
 }
-function Read-VAInput([string]$Prompt, [string]$Default, [string]$Note) {
-    <# "  Prompt (note) [default]: " with the default in green; returns the trimmed answer ('' = Enter). #>
+function Read-VAInput([string]$Prompt, [string]$Default, [string]$Note, [scriptblock]$Wait) {
+    <#
+    "  Prompt (note) [default]: " with the default in green; returns the trimmed answer ('' = Enter). -Wait runs
+    once the prompt is on screen; when it returns $false nobody is answering, and the result is $null.
+    #>
     Write-Host "  $Prompt" -NoNewline
     if ($Note) { Write-Host " ($Note)" -NoNewline -ForegroundColor DarkGray }
     if ("$Default" -ne '') { Write-Host ' [' -NoNewline; Write-Host $Default -NoNewline -ForegroundColor Green; Write-Host ']' -NoNewline }
     Write-Host ': ' -NoNewline
+    if ($Wait -and -not (& $Wait)) { Write-Host ''; return $null }
     "$(Read-Host)".Trim()
 }
 

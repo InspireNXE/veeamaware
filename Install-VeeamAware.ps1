@@ -104,9 +104,11 @@ function Show-Targets {
     }
     return $list
 }
-function Read-Choice([string]$Prompt, [string[]]$Allowed, [string]$Default, [string]$Note) {
+function Read-Choice([string]$Prompt, [string[]]$Allowed, [string]$Default, [string]$Note, [scriptblock]$Wait) {
     while ($true) {
-        $a = Read-VAInput $Prompt.Trim() $Default $Note
+        $a = Read-VAInput $Prompt.Trim() $Default $Note -Wait $Wait
+        if ($null -eq $a) { return $null }   # only with -Wait: nobody answered
+        $Wait = $null                        # somebody is there; no time limit on a second try
         if (-not $a -and $Default) { return $Default }
         if ($Allowed -contains $a.ToLowerInvariant()) { return $a.ToLowerInvariant() }
         Write-VAWarn "Please answer one of: $($Allowed -join ', ')"
@@ -248,11 +250,13 @@ function Read-Feature($Feature, [int]$WaitSeconds = 0) {
     $current = "$(Get-VASetupValue $json $Feature.Path)"
     $width = ($keys | ForEach-Object { $Feature.Options[$_].Length } | Measure-Object -Maximum).Maximum
     for ($i = 0; $i -lt $keys.Count; $i++) { Write-VAOption ($i + 1) $Feature.Options[$keys[$i]] -Width $width -Current:($keys[$i] -eq $current) }
+    $wait = $null
     if ($WaitSeconds) {
-        Write-VAHint "Waiting $([Math]::Round($WaitSeconds / 60)) minutes for an answer, then the update finishes without one."
-        if (-not (Wait-FirstKey $WaitSeconds)) { return $false }
+        Write-VAHint "With no answer in $([Math]::Round($WaitSeconds / 60)) minutes, the update finishes without one."
+        $wait = { Wait-FirstKey $WaitSeconds }
     }
-    $pick = Read-Choice $Feature.Prompt @(1..$keys.Count | ForEach-Object { "$_" }) "$([Math]::Max(0, $keys.IndexOf($current)) + 1)" 'number'
+    $pick = Read-Choice -Wait $wait $Feature.Prompt @(1..$keys.Count | ForEach-Object { "$_" }) "$([Math]::Max(0, $keys.IndexOf($current)) + 1)" 'number'
+    if ($null -eq $pick) { return $false }
     Set-VASetupValue $json $Feature.Path $keys[[int]$pick - 1]
     if ($WaitSeconds) { $true }
 }

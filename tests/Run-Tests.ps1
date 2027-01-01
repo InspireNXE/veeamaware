@@ -2621,7 +2621,7 @@ It 'new features: the installer writes the answer, also when Enter keeps the def
     }
     foreach ($case in @(@('', 'off'), @('2', 'crashed'), @('3', 'any'))) {
         $answer = $case[0]
-        function Read-VAInput { param($Prompt, $Default, $Note) $answer }
+        function Read-VAInput { param($Prompt, $Default, $Note, $Wait) $answer }
         $json = '{ "watch": { "health": { "enabled": true } } }' | ConvertFrom-Json
         Edit-NewFeatures @(Get-VANewFeatures $json) 6>$null
         Assert-Eq $json.watch.health.services.autoStart.mode $case[1]
@@ -2629,6 +2629,19 @@ It 'new features: the installer writes the answer, also when Enter keeps the def
     }
 }
 
+It 'new features: the prompt is on screen before anything waits for a key' {
+    $r = & (Get-Module VeeamAware) {
+        $script:seen = ''
+        function Write-Host { param($Object, [switch]$NoNewline, $ForegroundColor) $script:seen += "$Object" }
+        function Read-Host { ' 2 ' }
+        $script:atWait = $null
+        $answered = Read-VAInput 'What now' '1' 'number' -Wait { $script:atWait = $script:seen; $true }
+        $none = Read-VAInput 'What now' '1' 'number' -Wait { $false }
+        @{ AtWait = $script:atWait; Answered = $answered; None = $none; Plain = (Read-VAInput 'What now' '1' 'number') }
+    }
+    Assert-Eq $r.AtWait '  What now (number) [1]: '
+    Assert-Eq $r.Answered '2'; Assert-Eq $r.Plain '2'; Assert ($null -eq $r.None) 'no answer must not look like Enter'
+}
 It 'new features: an update asks, gives up when nobody answers, and never touches other settings' {
     $src = Get-Content -Raw (Join-Path $root 'Install-VeeamAware.ps1')
     $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
@@ -2643,7 +2656,7 @@ It 'new features: an update asks, gives up when nobody answers, and never touche
         $Update = $true; $NoPrompt = $noPrompt
         # While the question waits, somebody edits the file.
         function Wait-FirstKey { '{ "watch": { "intervalMinutes": 7 } }' | Set-Content $configPath; $someone }
-        function Read-VAInput { if ($answer -eq 'throw') { throw 'NonInteractive' }; $answer }
+        function Read-VAInput { param($Prompt, $Default, $Note, $Wait) if (-not (& $Wait)) { return $null }; if ($answer -eq 'throw') { throw 'NonInteractive' }; $answer }
         . ([scriptblock]::Create($block)) 3>$null 6>$null
         Get-Content -Raw $configPath | ConvertFrom-Json
     }
