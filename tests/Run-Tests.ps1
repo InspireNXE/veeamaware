@@ -2168,7 +2168,8 @@ It 'stuck sessions: no progress for noProgressMinutes' {
     Assert-Eq $r.Events.Count 1
     Assert-Eq $r.Events[0].details.reason 'stalled'
     # finished: forgotten
-    Update-VAStuckSessions $stuckCfg @() $h $t0.AddHours(7) | Out-Null
+    $s2.state = 'Stopped'
+    Update-VAStuckSessions $stuckCfg @($s2) $h $t0.AddHours(7) | Out-Null
     Assert-Eq @($h.stuckAlerted).Count 0; Assert-Eq $h.sessionProgress.Count 0
 }
 It 'stuck sessions: per-job limits' {
@@ -2631,8 +2632,10 @@ It 'a success after a stuck alert resolves it; a failure does not' {
 It 'stuckSent outlives the session, holds 200 ids, and is read back from state' {
     $c = (New-MockConfig).watch.health.sessions
     $h = New-VAHealthState
-    $null = Update-VAStuckSessions $c @(New-RunSession 'gone' 13) $h $t0
-    $null = Update-VAStuckSessions $c @() $h $t0.AddMinutes(5)
+    $s = New-RunSession 'gone' 13
+    $null = Update-VAStuckSessions $c @($s) $h $t0
+    $s.state = 'Stopped'
+    $null = Update-VAStuckSessions $c @($s) $h $t0.AddMinutes(5)
     Assert-Eq $h.stuckAlerted.Count 0
     Assert-Eq (@($h.stuckSent) -join ',') 'gone'
     Assert (Test-VAStuckAlerted -State @{ health = $h } -SessionId 'gone')
@@ -3114,10 +3117,18 @@ It 'stuck sessions: an all-clear when the session ends, with any result, once' {
     Assert ((ConvertTo-VAPlainText $e[0].report) -match 'Agent gone'); Assert-DiscordLimits (ConvertTo-VADiscordEmbeds $e[0].report)
     Assert-Eq @(& $run $h2 @($s) 10).Count 0
     # VBR no longer lists it: the name comes from the state.
-    $e = @(& $run $h @() 5); Assert-Eq $e.Count 1; Assert ($e[0].title -like '*no longer stuck (no longer running)')
-    # Still running but idle now: not known to be fine, so nothing is said.
+    # Missing from the list may be a hiccup, so that only counts after half an hour; coming back in between resets it.
+    $s.state = 'Working'; $s.endTime = $null
+    Assert-Eq @(& $run $h @() 5).Count 0; Assert-Eq @(& $run $h @() 30).Count 0
+    Assert-Eq @(& $run $h @($s) 35).Count 0
+    $h = ConvertTo-VAHealthState ($h | ConvertTo-Json -Depth 8 | ConvertFrom-Json -AsHashtable)
+    Assert-Eq @(& $run $h @() 40).Count 0; Assert-Eq @(& $run $h @() 55).Count 0
+    $e = @(& $run $h @() 71); Assert-Eq $e.Count 1; Assert ($e[0].title -like '*no longer stuck (no longer running)')
+    # Still running but idle now: not known to be fine, so nothing is said until it ends.
     $h = New-VAHealthState; $s = & $new 'b'; $null = & $run $h @($s) 0; $s.state = 'Idle'
     Assert-Eq @(& $run $h @($s) 5).Count 0
+    $s.state = 'Stopped'; $s.result.result = 'Success'
+    Assert-Eq @(& $run $h @($s) 10)[0].details.check 'stuckEnded'
 }
 It 'stuck sessions: the all-clear goes where the alert went and the job report does not' {
     $c = New-MockConfig; $c.discord.webhookUrl = ''
@@ -3125,12 +3136,16 @@ It 'stuck sessions: the all-clear goes where the alert went and the job report d
         @{ type = 'webhook'; name = 'all'; url = 'https://a.example' }, @{ type = 'webhook'; name = 'health'; url = 'https://b.example'; kinds = @('health'); minSeverity = 'warning' }
         @{ type = 'webhook'; name = 'critical'; url = 'https://c.example'; minSeverity = 'critical' }, @{ type = 'webhook'; name = 'jobs'; url = 'https://d.example'; kinds = @('session') }
         @{ type = 'webhook'; name = 'quiet'; url = 'https://e.example'; kinds = @('health'); includeResolved = $false } | ForEach-Object { [pscustomobject]$_ })
-    $who = { param($type, $result) $s = New-MockSession -Name 'Job' -Type $type -Result $result
-        (Get-VAStuckEndedTargets -Config $c -Session $s -Event (New-VAStuckEndedEvent -Id 'x' -Session $s)) -join ',' }
+    $who = { param($type, $result, $by = @{ WatcherReports = $true }) $s = New-MockSession -Name 'Job' -Type $type -Result $result
+        (Get-VAStuckEndedTargets -Config $c -Session $s @by -Event (New-VAStuckEndedEvent -Id 'x' -Session $s)) -join ',' }
     Assert-Eq (& $who 'BackupJob' 'Success') 'health'
     Assert-Eq (& $who 'BackupJob' 'Failed') 'health'
     Assert-Eq (& $who 'AgentBackup' 'Success') 'all,health'   # its report only goes to the digest
     Assert-Eq (& $who 'AgentBackup' 'Failed') 'health'
+    Assert-Eq (& $who 'BackupJob' 'Failed' @{}) 'all,health'   # no hook and missedSessions off: no report is coming
+    $c.targets[0]['includeDeferred'] = $true
+    Assert-Eq (& $who 'AgentBackup' 'Success') 'all,health'    # the watcher sends no digest-routed reports
+    Assert-Eq (& $who 'AgentBackup' 'Success' @{ Reported = $true }) 'health'
     Assert-Eq ((Get-VAStuckEndedTargets -Config $c -Event (New-VAStuckEndedEvent -Id 'x' -Name 'Job')) -join ',') 'all,health'
     Assert ((ConvertTo-VAEventJson ([ordered]@{ title = 't'; onlyTargets = @('x') })) -notmatch 'onlyTargets')
 }
@@ -3145,6 +3160,43 @@ It 'watcher: a health-only target hears that a stuck job ended, and only that' {
     Set-Sandbox @{ sessions = @($s) } @{ health = $state } @{} $w
     $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
     Assert-Eq ((Get-Sent) -join ';') 'session|True|Long job: Success'
+}
+It 'watcher: one undeliverable stuck message neither repeats nor holds up the others' {
+    $old = [datetimeoffset]::UtcNow.AddHours(-30)
+    $gone = New-RunMock 'Gone' 'Success' 5; $alsoGone = New-RunMock 'Also gone' 'Success' 5
+    $stuck = New-MockSession -Name 'Stuck'; $stuck.state = 'Working'; $stuck.endTime = $null; $stuck.creationTime = $old.ToString('o')
+    $prog = @{}; foreach ($x in $gone, $alsoGone) { $prog[$x.id] = @{ p = '40||'; at = $old.ToString('o'); n = $x.name } }
+    $state = @{ vbrVersion = '13.0.1'; stuckAlerted = @($gone.id, $alsoGone.id); stuckSent = @($gone.id, $alsoGone.id); sessionProgress = $prog }
+    Set-Sandbox @{ sessions = @($gone, $alsoGone, $stuck); reject = @('Gone is no longer*') } @{ health = $state } @{ kinds = @('health'); minSeverity = 'warning' } @{ health = @{ enabled = $true; services = @{ enabled = $false } } }
+    1..3 | ForEach-Object { $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1' }
+    Assert-Eq ((Get-Sent | ForEach-Object { ($_ -split '\|')[2] }) -join ';') 'Stuck appears stuck;Also gone is no longer stuck (finished: success)'
+    Assert (@((Get-SandboxState).health.stuckAlerted) -contains $gone.id) 'the failed one is not retried'
+    # Once it can be delivered it goes out, and only that.
+    @{ sessions = @($gone, $alsoGone, $stuck) } | ConvertTo-Json -Depth 9 | Set-Content (Join-Path $e2e 'mock.json')
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert-Eq @(Get-Sent).Count 3; Assert (@(Get-Sent)[-1] -like '*Gone is no longer stuck*')
+}
+It 'watcher: a late all-clear goes only to the target that missed it, also when the session is no longer listed' {
+    # "main" gets the job's own report; "mail" is health-only and down. The reject list matches by title.
+    $job = New-RunMock 'Job A' 'Failed' 5
+    $state = @{ vbrVersion = '13.0.1'; stuckAlerted = @($job.id); stuckSent = @($job.id); sessionProgress = @{ $job.id = @{ p = '40||'; at = [datetimeoffset]::UtcNow.AddHours(-9).ToString('o'); n = 'Job A'; j = $job.jobId } } }
+    Set-Sandbox @{ sessions = @($job); reject = @('*no longer stuck*') } @{ health = $state } @{} @{ health = @{ enabled = $true; services = @{ enabled = $false } } }
+    $cfg = Get-Content -Raw (Join-Path $e2e 'config\config.json') | ConvertFrom-Json
+    $cfg.targets = @($cfg.targets) + [pscustomobject]@{ type = 'fake'; name = 'mail'; kinds = @('health'); minSeverity = 'warning' }
+    $cfg | ConvertTo-Json -Depth 9 | Set-Content (Join-Path $e2e 'config\config.json')
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert-Eq ((Get-Sent) -join ';') 'session|False|Job A: Failed'
+    $kept = (Get-SandboxState).health.sessionProgress[$job.id]
+    Assert-Eq (@($kept.to) -join ',') 'mail'; Assert-Eq $kept.r 'Failed'
+    # Gone from the list, still undeliverable, then working again.
+    @{ sessions = @(); reject = @('*no longer stuck*') } | ConvertTo-Json -Depth 9 | Set-Content (Join-Path $e2e 'mock.json')
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'; Assert-Eq @(Get-Sent).Count 1
+    @{ sessions = @() } | ConvertTo-Json -Depth 9 | Set-Content (Join-Path $e2e 'mock.json')
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert-Eq @(Get-Sent).Count 2; Assert-Eq @(Get-Sent)[-1] 'health|True|Job A is no longer stuck (finished: failed)'
+    Assert ($output -match "to fake target 'mail'" -and $output -notmatch "to fake target 'main'") 'it went to the wrong target'
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'; Assert-Eq @(Get-Sent).Count 2
+    Assert-Eq @((Get-SandboxState).health.stuckAlerted).Count 0
 }
 It 'setup: a target can get only server health, and change what it gets later' {
     $j = '{ "discord": {} }' | ConvertFrom-Json
@@ -3161,6 +3213,12 @@ It 'setup: a target can get only server health, and change what it gets later' {
     Assert-Eq ((Get-VASetupTargets $j).Scope -join ',') 'info,critical'
     Assert (-not $j.targets[0].PSObject.Properties['kinds'] -and -not $j.discord.PSObject.Properties['kinds'])
     $j.targets[0] | Add-Member kinds @('malware', 'health'); Assert-Eq (Get-VASetupTargets $j)[1].Scope 'custom'
+    Assert-Eq (Get-VASetupScope ([pscustomobject]@{ minSeverity = 'Warning' }) 'teams') 'warning'
+    # A digest must not be left with only a target that takes none.
+    $j | Add-Member digests @([pscustomobject]@{ name = 'daily'; targets = @('ops') }, [pscustomobject]@{ name = 'weekly'; targets = @('ops', 'discord') })
+    Set-VASetupScope -Json $j -Name 'ops' -Scope health
+    Assert-Eq "$($j.digests[0].targets) | $($j.digests[1].targets)" '* | discord'
+    Assert-Eq (Get-VASetupScope ([pscustomobject]@{ kinds = @('health'); minSeverity = 'critical' }) 'teams') 'custom'
     # The Discord block keeps nothing from a removed health-only target.
     Set-VASetupScope -Json $j -Name 'discord' -Scope health; Remove-VASetupTarget -Json $j -Name 'discord'
     $null = Add-VASetupTarget -Json $j -Type discord -Url 'https://discord.com/api/webhooks/1/abc'

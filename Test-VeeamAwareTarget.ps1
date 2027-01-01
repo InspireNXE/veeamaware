@@ -64,9 +64,9 @@ foreach ($t in $chosen) {
             $out = @(Test-VATarget -Config $config -Target $t -SourceText $SourceText)
         }
         if ($WhatIf) { Write-Host "----- $($t.type) target '$($t.name)' would receive:"; $out | ForEach-Object { Write-Host $_ } }
-        foreach ($w in @($out | Where-Object { $_ -is [System.Management.Automation.PSCustomObject] } | ForEach-Object { Get-VAProp $_ 'TargetWarning' }) +
-            @(if ("$($t.type)" -eq 'm365') { Get-VAM365ExpiryWarning (Get-VAM365Settings $t) }) | Where-Object { $_ }) { Write-Host "  Target '$($t.name)': $w" -ForegroundColor Yellow }
-        if (-not $WhatIf) { Set-VATargetResult -Target $t.name }   # it works again: no need for the digest to say otherwise
+        $warned = @($out | Where-Object { $_ -is [System.Management.Automation.PSCustomObject] } | ForEach-Object { Get-VAProp $_ 'TargetWarning' } | Where-Object { $_ })
+        foreach ($w in $warned + @(if ("$($t.type)" -eq 'm365') { Get-VAM365ExpiryWarning (Get-VAM365Settings $t) }) | Where-Object { $_ }) { Write-Host "  Target '$($t.name)': $w" -ForegroundColor Yellow }
+        if (-not $WhatIf) { Set-VATargetResult -Target $t.name -ErrorText ($warned -join '; ') }   # what the digest says about it
         if ($WhatIf) { Write-Host "  Built a test message for $($t.type) target '$($t.name)' (WhatIf: nothing sent)." -ForegroundColor Green }
         else { Write-Host "  Sent a test message to $($t.type) target '$($t.name)'." -ForegroundColor Green }
     }

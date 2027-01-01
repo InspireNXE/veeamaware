@@ -62,7 +62,7 @@ function ConvertTo-VAHealthState {
     }
     foreach ($k in @($h.sessionProgress.Keys)) {
         $p = $h.sessionProgress[$k]
-        if ($p -is [System.Collections.IDictionary]) { foreach ($d in 'at', 'ra') { if ($p.Contains($d)) { $p[$d] = & $time $p[$d] } } } else { $h.sessionProgress.Remove($k) }
+        if ($p -is [System.Collections.IDictionary]) { foreach ($d in 'at', 'ra', 's', 'm') { if ($p.Contains($d)) { $p[$d] = & $time $p[$d] } } } else { $h.sessionProgress.Remove($k) }
     }
     foreach ($k in 'watchFailingSince', 'watchAlertedAt', 'servicesAlertedAt', 'servicesUpSince', 'servicesOutageSince', 'upgradeSince', 'quietUntil', 'maintenanceUntil', 'staleAlertedAt') { $h[$k] = & $time $h[$k] }
     $h.watchFailures = [int]$h.watchFailures
@@ -639,7 +639,8 @@ function Update-VAStuckSessions {
         $changedAt = if ($prev -and "$($prev['p'])" -eq $sig -and $prev['at']) { $prev['at'] } else { Get-VAIso $Now }
         $entry = [ordered]@{ p = $sig; at = $changedAt }
         # t: typical seconds (-1 = not known); ra/rn: when the alert or last reminder went out, reminders sent;
-        # n/j/s: job name, job id and start, for the all-clear once the session is gone
+        # n/j/s: job name, job id and start, for the all-clear once the session is gone; m/mc: missing from the list since, and for how many reads;
+        # to/r: an all-clear that could not be delivered, the targets it was for and the job's result
         foreach ($k in 't', 'ra', 'rn', 'n', 'j', 's') { if ($prev -and $prev.Contains($k)) { $entry[$k] = $prev[$k] } }
         $progress[$id] = $entry
         if ($Quiet) { continue }
@@ -678,19 +679,56 @@ function Update-VAStuckSessions {
             $entry.n = "$($s.name)"; $entry.j = "$($s.jobId)"; $entry.s = Get-VAIso $start
         }
     }
-    # Alerted sessions that ended since the last run. One that still runs but is no longer watched (now idle, or
-    # excluded meanwhile) is dropped without a word: nothing about it is known to be fine.
+    # Alerted sessions that are not among the running ones now. Only one that VBR lists as stopped has surely ended. One
+    # that is idle or excluded meanwhile is kept until it ends. One that is missing may only have been missed: reading
+    # the list can skip sessions without an error, so that counts as ended after half an hour and three reads.
     foreach ($id in @($alerted | Where-Object { -not $progress.Contains($_) })) {
         $s = $Sessions | Where-Object { $_ -and "$($_.id)" -eq $id } | Select-Object -First 1
-        $old = if ($Health.sessionProgress.Contains($id)) { $Health.sessionProgress[$id] } else { @{} }
-        if (($s -and "$($s.state)" -ne 'Stopped') -or (-not $s -and -not $old['n'])) { continue }
-        $events.Add((New-VAStuckEndedEvent -Id $id -Session $s -Name $old['n'] -JobId $old['j'] -Start $old['s'] -Now $Now))
+        $old = [ordered]@{}
+        if ($Health.sessionProgress.Contains($id)) { foreach ($k in $Health.sessionProgress[$id].Keys) { $old[$k] = $Health.sessionProgress[$id][$k] } }
+        if ($s -and "$($s.state)" -ne 'Stopped') {
+            $old['n'] = "$($s.name)"; $old['j'] = "$($s.jobId)"; foreach ($k in 'm', 'mc') { $old.Remove($k) }
+            $progress[$id] = $old; continue
+        }
+        # An undelivered all-clear goes out as it was: who gets it cannot be worked out again once the session is gone.
+        $to = @($old['to'] | Where-Object { $_ })
+        if (-not $s -and -not $to) {
+            if (-not $old['n']) { continue }   # from an earlier version: nothing to name it by
+            $missing = ConvertTo-VADate $old['m']
+            if (-not $missing) { $missing = $Now; $old['m'] = Get-VAIso $Now }
+            $old['mc'] = [int]$old['mc'] + 1
+            if (($Now - $missing).TotalMinutes -lt 30 -or $old['mc'] -lt 3) { $progress[$id] = $old; continue }
+        }
+        $ended = New-VAStuckEndedEvent -Id $id -Session $s -Name $old['n'] -JobId $old['j'] -Start $old['s'] -Result $old['r'] -Now $Now
+        if ($to) { $ended['onlyTargets'] = $to }
+        $events.Add($ended)
     }
     $Health.sessionProgress = $progress
     # Every alerted id, taken before the finished ones are pruned. A new array, so a snapshot can roll it back.
     $Health.stuckSent = @(@($Health.stuckSent) + @($alerted | Where-Object { @($Health.stuckSent) -notcontains $_ }) | Where-Object { $_ } | Select-Object -Last 200)
     $Health.stuckAlerted = @($alerted | Where-Object { $progress.Contains($_) })
     [pscustomobject]@{ Running = $running; Events = $events.ToArray() }
+}
+
+function Restore-VAStuckSession {
+    <#
+    Takes back what one undelivered stuck event changed, so the next run sends it again and no other session's events.
+    For an all-clear, -Event and the targets it was for (-To) are kept with it.
+    #>
+    param([Parameter(Mandatory)]$Health, [Parameter(Mandatory)]$Snapshot, [Parameter(Mandatory)][string]$Id, $Event, [string[]]$To = @())
+    foreach ($k in 'stuckAlerted', 'stuckSent') {
+        $rest = @($Health[$k] | Where-Object { $_ -ne $Id })
+        $Health[$k] = @(if (@($Snapshot[$k]) -contains $Id) { $rest + $Id } else { $rest })
+    }
+    $all = [ordered]@{}; foreach ($k in $Health.sessionProgress.Keys) { $all[$k] = $Health.sessionProgress[$k] }
+    if ($Snapshot.sessionProgress.Contains($Id)) { $all[$Id] = $Snapshot.sessionProgress[$Id] }
+    if ($To) {
+        $keep = [ordered]@{}   # a copy: the snapshot may be used again
+        if ($all.Contains($Id)) { foreach ($k in $all[$Id].Keys) { $keep[$k] = $all[$Id][$k] } }
+        $keep['to'] = $To; $keep['r'] = $Event.details.result; $keep['n'] = $Event.details.jobName; $keep['j'] = $Event.details.jobId
+        $all[$Id] = $keep
+    }
+    $Health.sessionProgress = $all
 }
 
 function Test-VAStuckAlerted {
@@ -894,9 +932,9 @@ function New-VAStuckSessionEvent {
 
 function New-VAStuckEndedEvent {
     <# The all-clear for a stuck alert: the session ended, with any result. $Session is $null when VBR no longer lists it. #>
-    param([Parameter(Mandatory)][string]$Id, $Session, [string]$Name, [string]$JobId, $Start, [datetimeoffset]$Now = [datetimeoffset]::UtcNow)
+    param([Parameter(Mandatory)][string]$Id, $Session, [string]$Name, [string]$JobId, $Start, [string]$Result, [datetimeoffset]$Now = [datetimeoffset]::UtcNow)
     if ($Session) { $Name = "$($Session.name)"; $JobId = "$($Session.jobId)"; $Start = $Session.creationTime }
-    $result = if ($Session) { "$(Get-VAProp $Session 'result.result' '')" } else { '' }
+    if ($Session) { $Result = "$(Get-VAProp $Session 'result.result' '')" }
     $from = ConvertTo-VADate $Start
     $to = if ($Session) { ConvertTo-VADate (Get-VAProp $Session 'endTime') }
     $took = if ($from -and $to -and $to -gt $from) { Format-VADuration ($to - $from) }
@@ -915,12 +953,13 @@ function New-VAStuckEndedEvent {
 function Get-VAStuckEndedTargets {
     <#
     Who gets the all-clear: targets that took the stuck alert, and that the job's own report won't reach. A target that
-    gets job reports would otherwise hear it twice.
+    gets job reports would otherwise hear it twice. A report is only counted on when the post-job hook has sent it
+    (-Reported) or the watcher is about to (-WatcherReports: missedSessions, which skips digest routes).
     #>
-    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Event, $Session)
-    $alert = New-VAEvent -Kind health -Severity warning -Title 'stuck' -Report $Event.report
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Event, $Session, [switch]$Reported, [switch]$WatcherReports)
+    $alert = New-VAEvent -Kind health -Severity warning -Status 'Stuck' -Title 'stuck' -Report $Event.report -Details ([ordered]@{ check = 'stuckSession' })
     $own = $null
-    if ($Session) {
+    if ($Session -and ($Reported -or ($WatcherReports -and (Get-VASessionRoute -Config $Config -Session $Session).Mode -in 'immediate', 'both'))) {
         $route = Get-VASessionRoute -Config $Config -Session $Session
         $severity = Get-VAResultSeverity "$(Get-VAProp $Session 'result.result' '')"
         if ($route.Mode -ne 'off') { $own = New-VAEvent -Kind session -Severity $severity -Title 'report' -Report $Event.report -Resolved:($severity -eq 'success') -Deferred:($route.Mode -eq 'digest') }

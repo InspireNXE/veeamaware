@@ -77,6 +77,7 @@ $deliver = {
     param($e)
     if ("$(Get-VAProp $e.details 'check' '')" -eq 'flapping') { Write-VALog "Flapping: $($e.title)" -Level Warning }
     $only = if ($e.Contains('onlyTargets')) { @($e['onlyTargets']) } else { @() }
+    $e.Remove('onlyTargets')   # internal; plugins see the event
     $script:sent += Send-VAEvent -Config $config -Event $e -OnlyTargets $only -WhatIf:$WhatIf -Outages $outages -Track
 }
 
@@ -190,10 +191,20 @@ try {
         $toSend = @(foreach ($e in $r.Events) {
                 if ($e.details.check -ne 'stuckEnded') { Write-VALog "Session appears stuck: $($e.details.jobName) ($($e.details.reason))" -Level Warning; $e; continue }
                 Write-VALog $e.title
-                $e['onlyTargets'] = @(Get-VAStuckEndedTargets -Config $config -Event $e -Session ($sessions | Where-Object { "$($_.id)" -eq $e.details.sessionId } | Select-Object -First 1))
+                if ($e.Contains('onlyTargets')) { $e; continue }   # a retry: the same targets as before
+                $e['onlyTargets'] = @(Get-VAStuckEndedTargets -Config $config -Event $e -Session ($sessions | Where-Object { "$($_.id)" -eq $e.details.sessionId } | Select-Object -First 1) `
+                        -Reported:(@($state.notifiedSessions) -contains $e.details.sessionId) -WatcherReports:([bool]$w.missedSessions))
                 if ($e['onlyTargets'].Count) { $e }   # none: the job's own report tells everyone
             })
-        Send-HealthEvents $toSend $snap
+        # One by one: these go to different targets, so one that fails must neither hold up nor repeat the others.
+        foreach ($e in $toSend) {
+            $to = @(if ($e.Contains('onlyTargets')) { $e['onlyTargets'] })   # read first: $deliver takes it off the event
+            try { Send-WatchEvent $e }
+            catch {
+                Write-VALog "Health alert not delivered, will retry next run: $($_.Exception.Message)" -Level Warning
+                Restore-VAStuckSession -Health $health -Snapshot $snap -Id $e.details.sessionId -Event $e -To $to
+            }
+        }
     }
     if ($w.missedSessions) {
         foreach ($s in @($sessions | Where-Object { Test-VAReportableSession $_ })) {

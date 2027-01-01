@@ -37,7 +37,7 @@ function Get-VASetupTargets {
     param([Parameter(Mandatory)]$Json)
     $d = Get-VAProp $Json 'discord'
     if ($d -and -not (Test-VAPlaceholderUrl (Get-VAProp $d 'webhookUrl'))) {
-        [pscustomobject]@{ Name = 'discord'; Type = 'discord'; Url = "$($d.webhookUrl)"; MinSeverity = "$(Get-VAProp $d 'minSeverity' 'info')"; Scope = Get-VASetupScope $d 'discord'; InBlock = $true }
+        [pscustomobject]@{ Name = 'discord'; Type = 'discord'; Url = "$($d.webhookUrl)"; MinSeverity = "$(Get-VAProp $d 'minSeverity' 'info')".ToLowerInvariant(); Scope = Get-VASetupScope $d 'discord'; InBlock = $true }
     }
     foreach ($t in @(Get-VAProp $Json 'targets' @())) {
         if (-not $t -or -not (Get-VAProp $t 'enabled' $true)) { continue }
@@ -45,7 +45,7 @@ function Get-VASetupTargets {
         if ("$(Get-VAProp $t 'type')" -eq 'email') { $m = Get-VAEmailSettings (ConvertTo-VAHashtable $t); $url = "smtp://$($m.Server):$($m.Port)" }
         if ("$(Get-VAProp $t 'type')" -eq 'm365') { $url = "m365://$(Get-VAProp $t 'from' '')" }
         [pscustomobject]@{ Name = "$(Get-VAProp $t 'name')"; Type = "$(Get-VAProp $t 'type')"; Url = $url; InBlock = $false
-            MinSeverity = "$(Get-VAProp $t 'minSeverity' $(if ("$(Get-VAProp $t 'type')" -in $script:VASetupMailTypes) { 'warning' } else { 'info' }))"; Scope = Get-VASetupScope $t "$(Get-VAProp $t 'type')" }
+            MinSeverity = "$(Get-VAProp $t 'minSeverity' $(if ("$(Get-VAProp $t 'type')" -in $script:VASetupMailTypes) { 'warning' } else { 'info' }))".ToLowerInvariant(); Scope = Get-VASetupScope $t "$(Get-VAProp $t 'type')" }
     }
 }
 
@@ -72,9 +72,10 @@ function Get-VASetupScope {
     <# What a target gets: a key of Get-VASetupSeverities, or 'custom' when "kinds" was set by hand. #>
     param($Entry, [string]$Type)
     $kinds = @(Get-VAProp $Entry 'kinds' @('*'))
-    if ($kinds.Count -eq 1 -and $kinds[0] -eq 'health') { return 'health' }
+    $sev = "$(Get-VAProp $Entry 'minSeverity' $(if ($Type -in $script:VASetupMailTypes) { 'warning' } else { 'info' }))".ToLowerInvariant()
+    # Health with "critical" is something else: stuck jobs and a failing watcher are warnings.
+    if ($kinds.Count -eq 1 -and $kinds[0] -eq 'health' -and $sev -ne 'critical') { return 'health' }
     if ($kinds -notcontains '*') { return 'custom' }
-    $sev = "$(Get-VAProp $Entry 'minSeverity' $(if ($Type -in $script:VASetupMailTypes) { 'warning' } else { 'info' }))"
     if ($sev -eq 'success') { 'info' } else { $sev }
 }
 
@@ -84,7 +85,7 @@ function Set-VASetupScope {
     $t = @(Get-VASetupTargets $Json | Where-Object Name -eq $Name)
     if (-not $t) { throw "No target named '$Name'." }
     $o = if ($t[0].InBlock) { $Json.discord } else { @($Json.targets | Where-Object { $_ -and "$(Get-VAProp $_ 'name')" -eq $Name -and (Get-VAProp $_ 'enabled' $true) })[0] }
-    if ($Scope -eq 'health') { $o | Add-Member kinds ([string[]]@('health')) -Force } else { $o.PSObject.Properties.Remove('kinds') }
+    if ($Scope -eq 'health') { $o | Add-Member kinds ([string[]]@('health')) -Force; Remove-VASetupDigestTarget -Json $Json -Name $Name } else { $o.PSObject.Properties.Remove('kinds') }
     $o | Add-Member minSeverity $(if ($Scope -eq 'health') { 'warning' } else { $Scope }) -Force
 }
 
@@ -175,7 +176,12 @@ function Remove-VASetupTarget {
     if (-not $t) { throw "No target named '$Name'." }
     if ($t[0].InBlock) { $Json.discord.webhookUrl = '' }
     else { $Json | Add-Member targets @(@(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and "$(Get-VAProp $_ 'name')" -ne $Name }) -Force }
-    # A digest that named it would fail validation; one left with no targets goes back to all of them.
+    Remove-VASetupDigestTarget -Json $Json -Name $Name
+}
+
+function Remove-VASetupDigestTarget {
+    <# Takes a target that is gone, or takes no digests, off the digests that name it; one left with none goes to all. #>
+    param([Parameter(Mandatory)]$Json, [Parameter(Mandatory)][string]$Name)
     foreach ($d in @(Get-VAProp $Json 'digests' @() | Where-Object { $_ })) {
         $to = @(Get-VAProp $d 'targets' @('*'))
         if ($to -contains $Name) {

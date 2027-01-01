@@ -31,7 +31,7 @@ A target with a setting that can't work (a bad URL, an unknown type, a missing s
 
 In the installer, **Targets → w** changes what a target gets: everything, warnings and failures, failures only, or only server health.
 
-**Only stopped services, stuck jobs and a failing watcher:** choose *Only server health*, or set `"kinds": ["health"]` and `"minSeverity": "warning"`. Such a target gets no job reports, security or storage alerts, or digests.
+**Only stopped services, stuck jobs and a failing watcher:** choose *Only server health*, or set `"kinds": ["health"]` and `"minSeverity": "warning"`. Such a target gets no job reports, security or storage alerts, or digests. The digest is also what reports failing targets and a Microsoft 365 certificate about to expire, so leave at least one target that gets it.
 
 ## More than one channel
 
@@ -163,7 +163,7 @@ Microsoft takes 30 minutes to 2 hours to apply changes, so a first test can fail
 
 ```powershell
 $new = New-SelfSignedCertificate -Subject 'CN=VeeamAware mail' -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 2048 -KeyUsage DigitalSignature -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(2)
-[IO.File]::WriteAllBytes("$HOME\Desktop\veeamaware-mail.cer", (Get-Item "Cert:\LocalMachine\My\$($new.Thumbprint)").RawData)
+[IO.File]::WriteAllBytes((Join-Path ([Environment]::GetFolderPath('Desktop')) 'veeamaware-mail.cer'), (Get-Item "Cert:\LocalMachine\My\$($new.Thumbprint)").RawData)
 $new.Thumbprint
 ```
 

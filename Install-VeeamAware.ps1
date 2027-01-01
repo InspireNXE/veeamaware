@@ -259,7 +259,8 @@ function Read-M365Options([string]$SecretName) {
         if ($probe) { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue }
         if ($made -and -not $keep) { Remove-Item -LiteralPath "Cert:\LocalMachine\My\$made" -DeleteKey -ErrorAction SilentlyContinue   # -DeleteKey: the key stays on disk otherwise
             if ($cer) { Remove-Item -LiteralPath $cer -ErrorAction SilentlyContinue }
-            Write-VAHint 'The new certificate was removed again.' }
+            if (Test-Path -LiteralPath "Cert:\LocalMachine\My\$made") { Write-VAWarn "The new certificate $made could not be removed; delete it from the computer's Personal store." }
+            else {            Write-VAHint 'The new certificate was removed again.' } }
     }
     if ($o['secret']) { $o.secretFile = "secrets\$SecretName-secret.json" }
     return $o
@@ -487,8 +488,9 @@ function Edit-Digest {
     $at = Read-Text 'At' "$(Get-VAProp $d 'schedule.at' '08:00')" '^([01]\d|2[0-3]):[0-5]\d$' 'Use 24-hour HH:mm, e.g. 08:00' 'HH:mm, server time'
     $d.schedule | Add-Member at $at -Force
 
-    # Which targets get it (only worth asking with more than one).
-    $list = @(Get-VASetupTargets $json)
+    # Which targets get it (only worth asking with more than one). Targets for server health only take no digests.
+    $list = @(Get-VASetupTargets $json | Where-Object Scope -ne 'health')
+    if (-not $list -and @(Get-VASetupTargets $json)) { Write-VAWarn 'Every target gets only server health, so nobody receives this digest. Change that under Targets (w).' }
     if ($list.Count -gt 1) {
         $names = @($list | ForEach-Object Name)
         $cur = @(Get-VAProp $d 'targets' @('*'))
