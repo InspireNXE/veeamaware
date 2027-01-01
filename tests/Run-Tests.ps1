@@ -3100,6 +3100,73 @@ It 'watcher: starts nothing that was stopped cleanly, with -WhatIf, in maintenan
     }
 }
 
+It 'stuck sessions: an all-clear when the session ends, with any result, once' {
+    $set = (Get-VADefaultConfig).watch.health.sessions
+    $run = { param($h, $list, $min) @((Update-VAStuckSessions -Settings $set -Sessions $list -Health $h -Now $t0.AddMinutes($min)).Events) }
+    $new = { param($id) $s = New-RunSession $id 30; $s | Add-Member result ([pscustomobject]@{ result = 'None'; message = '' }) -Force; $s }
+    $h = New-VAHealthState; $s = & $new 'a'
+    Assert-Eq @(& $run $h @($s) 0)[0].details.check 'stuckSession'
+    $s.state = 'Stopped'; $s.endTime = $t0.AddMinutes(3).ToString('o'); $s.result.result = 'Failed'; $s.result.message = 'Agent gone'
+    $h2 = ConvertTo-VAHealthState ($h | ConvertTo-Json -Depth 8 | ConvertFrom-Json -AsHashtable)
+    $e = @(& $run $h2 @($s) 5)
+    Assert-Eq $e.Count 1; Assert $e[0].resolved; Assert-Eq $e[0].details.check 'stuckEnded'
+    Assert ($e[0].title -like '*no longer stuck (finished: failed)'); Assert-Eq $e[0].report.status 'failed'
+    Assert ((ConvertTo-VAPlainText $e[0].report) -match 'Agent gone'); Assert-DiscordLimits (ConvertTo-VADiscordEmbeds $e[0].report)
+    Assert-Eq @(& $run $h2 @($s) 10).Count 0
+    # VBR no longer lists it: the name comes from the state.
+    $e = @(& $run $h @() 5); Assert-Eq $e.Count 1; Assert ($e[0].title -like '*no longer stuck (no longer running)')
+    # Still running but idle now: not known to be fine, so nothing is said.
+    $h = New-VAHealthState; $s = & $new 'b'; $null = & $run $h @($s) 0; $s.state = 'Idle'
+    Assert-Eq @(& $run $h @($s) 5).Count 0
+}
+It 'stuck sessions: the all-clear goes where the alert went and the job report does not' {
+    $c = New-MockConfig; $c.discord.webhookUrl = ''
+    $c.targets = @(
+        @{ type = 'webhook'; name = 'all'; url = 'https://a.example' }, @{ type = 'webhook'; name = 'health'; url = 'https://b.example'; kinds = @('health'); minSeverity = 'warning' }
+        @{ type = 'webhook'; name = 'critical'; url = 'https://c.example'; minSeverity = 'critical' }, @{ type = 'webhook'; name = 'jobs'; url = 'https://d.example'; kinds = @('session') }
+        @{ type = 'webhook'; name = 'quiet'; url = 'https://e.example'; kinds = @('health'); includeResolved = $false } | ForEach-Object { [pscustomobject]$_ })
+    $who = { param($type, $result) $s = New-MockSession -Name 'Job' -Type $type -Result $result
+        (Get-VAStuckEndedTargets -Config $c -Session $s -Event (New-VAStuckEndedEvent -Id 'x' -Session $s)) -join ',' }
+    Assert-Eq (& $who 'BackupJob' 'Success') 'health'
+    Assert-Eq (& $who 'BackupJob' 'Failed') 'health'
+    Assert-Eq (& $who 'AgentBackup' 'Success') 'all,health'   # its report only goes to the digest
+    Assert-Eq (& $who 'AgentBackup' 'Failed') 'health'
+    Assert-Eq ((Get-VAStuckEndedTargets -Config $c -Event (New-VAStuckEndedEvent -Id 'x' -Name 'Job')) -join ',') 'all,health'
+    Assert ((ConvertTo-VAEventJson ([ordered]@{ title = 't'; onlyTargets = @('x') })) -notmatch 'onlyTargets')
+}
+It 'watcher: a health-only target hears that a stuck job ended, and only that' {
+    $s = New-RunMock 'Long job' 'Success' 5
+    $state = @{ vbrVersion = '13.0.1'; stuckAlerted = @($s.id); stuckSent = @($s.id); sessionProgress = @{ $s.id = @{ p = '40||'; at = [datetimeoffset]::UtcNow.AddHours(-9).ToString('o'); n = 'Long job' } } }
+    $w = @{ health = @{ enabled = $true; services = @{ enabled = $false } } }
+    Set-Sandbox @{ sessions = @($s) } @{ health = $state } @{ kinds = @('health'); minSeverity = 'warning' } $w
+    Assert-Eq (Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1') 0
+    Assert-Eq ((Get-Sent) -join ';') 'health|True|Long job is no longer stuck (finished: success)'
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'; Assert-Eq @(Get-Sent).Count 1
+    Set-Sandbox @{ sessions = @($s) } @{ health = $state } @{} $w
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert-Eq ((Get-Sent) -join ';') 'session|True|Long job: Success'
+}
+It 'setup: a target can get only server health, and change what it gets later' {
+    $j = '{ "discord": {} }' | ConvertFrom-Json
+    $spec = ConvertFrom-VATargetSpec 'teams:ops@health=https://contoso.example/x'
+    $null = Add-VASetupTarget -Json $j -Type teams -Name $spec.Name -Url $spec.Url -MinSeverity $spec.MinSeverity
+    $null = Add-VASetupTarget -Json $j -Type discord -Url 'https://discord.com/api/webhooks/1/abc' -MinSeverity health
+    Assert-Eq ((Get-VASetupTargets $j).Scope -join ',') 'health,health'
+    $round = $j | ConvertTo-Json -Depth 9 | ConvertFrom-Json
+    $c = New-MockConfig; $c.discord.webhookUrl = ''; $c.targets = @($round.targets); $t = @(Get-VATargets $c)[0]
+    $wants = { param($kind, $sev, $res = $false) Test-VATargetWants $c $t (New-VAEvent -Kind $kind -Severity $sev -Title 't' -Resolved:$res -Report (New-VATestReport)) }
+    Assert (& $wants 'health' 'critical'); Assert (& $wants 'health' 'success' $true); Assert (-not (& $wants 'health' 'info'))
+    foreach ($k in 'session', 'malware', 'repository', 'digest') { Assert (-not (& $wants $k 'critical')) $k }
+    Set-VASetupScope -Json $j -Name 'ops' -Scope critical; Set-VASetupScope -Json $j -Name 'discord' -Scope info
+    Assert-Eq ((Get-VASetupTargets $j).Scope -join ',') 'info,critical'
+    Assert (-not $j.targets[0].PSObject.Properties['kinds'] -and -not $j.discord.PSObject.Properties['kinds'])
+    $j.targets[0] | Add-Member kinds @('malware', 'health'); Assert-Eq (Get-VASetupTargets $j)[1].Scope 'custom'
+    # The Discord block keeps nothing from a removed health-only target.
+    Set-VASetupScope -Json $j -Name 'discord' -Scope health; Remove-VASetupTarget -Json $j -Name 'discord'
+    $null = Add-VASetupTarget -Json $j -Type discord -Url 'https://discord.com/api/webhooks/1/abc'
+    Assert-Eq (Get-VASetupTargets $j)[0].Scope 'info'
+}
+
 # ---- Questions about new features ---------------------------------------------------------------------------
 It 'new features: asked until answered, and only when they apply' {
     $path = 'watch.health.services.autoStart.mode'

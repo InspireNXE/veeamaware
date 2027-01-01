@@ -59,7 +59,7 @@ function ConvertTo-VAEventJson {
     <# Public JSON form of an event (drops internal routing hints). #>
     param([Parameter(Mandatory)]$Event)
     $copy = [ordered]@{}
-    foreach ($k in $Event.Keys) { if ($k -notin 'mention', 'mentionExtra') { $copy[$k] = $Event[$k] } }
+    foreach ($k in $Event.Keys) { if ($k -notin 'mention', 'mentionExtra', 'onlyTargets') { $copy[$k] = $Event[$k] } }
     return ($copy | ConvertTo-Json -Depth 12 -Compress)
 }
 

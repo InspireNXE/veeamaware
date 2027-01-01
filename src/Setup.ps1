@@ -20,7 +20,8 @@ $script:VASetupTypes = [ordered]@{
         Pattern = '^m365://\S+$'; Example = 'm365://veeam@example.com' }
 }
 $script:VASetupMailTypes = @('email', 'm365')
-$script:VASetupSeverities = [ordered]@{ info = 'Everything (successes too)'; warning = 'Warnings and failures'; critical = 'Failures only' }
+$script:VASetupSeverities = [ordered]@{ info = 'Everything (successes too)'; warning = 'Warnings and failures'; critical = 'Failures only'
+    health = 'Only server health: stopped services, stuck jobs, the watcher failing (no job reports or digests)' }
 
 function Test-VAPlaceholderUrl { param([AllowNull()][string]$Url) "$Url" -notmatch '^https?://' -or "$Url" -match 'replace-me' }
 
@@ -32,11 +33,11 @@ function Format-VAMaskedUrl {
 }
 
 function Get-VASetupTargets {
-    <# The enabled targets in a parsed config: Name, Type, Url, MinSeverity, InBlock (top-level discord). #>
+    <# The enabled targets in a parsed config: Name, Type, Url, MinSeverity, Scope (what it gets), InBlock (top-level discord). #>
     param([Parameter(Mandatory)]$Json)
     $d = Get-VAProp $Json 'discord'
     if ($d -and -not (Test-VAPlaceholderUrl (Get-VAProp $d 'webhookUrl'))) {
-        [pscustomobject]@{ Name = 'discord'; Type = 'discord'; Url = "$($d.webhookUrl)"; MinSeverity = "$(Get-VAProp $d 'minSeverity' 'info')"; InBlock = $true }
+        [pscustomobject]@{ Name = 'discord'; Type = 'discord'; Url = "$($d.webhookUrl)"; MinSeverity = "$(Get-VAProp $d 'minSeverity' 'info')"; Scope = Get-VASetupScope $d 'discord'; InBlock = $true }
     }
     foreach ($t in @(Get-VAProp $Json 'targets' @())) {
         if (-not $t -or -not (Get-VAProp $t 'enabled' $true)) { continue }
@@ -44,7 +45,7 @@ function Get-VASetupTargets {
         if ("$(Get-VAProp $t 'type')" -eq 'email') { $m = Get-VAEmailSettings (ConvertTo-VAHashtable $t); $url = "smtp://$($m.Server):$($m.Port)" }
         if ("$(Get-VAProp $t 'type')" -eq 'm365') { $url = "m365://$(Get-VAProp $t 'from' '')" }
         [pscustomobject]@{ Name = "$(Get-VAProp $t 'name')"; Type = "$(Get-VAProp $t 'type')"; Url = $url; InBlock = $false
-            MinSeverity = "$(Get-VAProp $t 'minSeverity' $(if ("$(Get-VAProp $t 'type')" -in $script:VASetupMailTypes) { 'warning' } else { 'info' }))" }
+            MinSeverity = "$(Get-VAProp $t 'minSeverity' $(if ("$(Get-VAProp $t 'type')" -in $script:VASetupMailTypes) { 'warning' } else { 'info' }))"; Scope = Get-VASetupScope $t "$(Get-VAProp $t 'type')" }
     }
 }
 
@@ -65,6 +66,26 @@ function Get-VAKeptDisabledNames {
     param([Parameter(Mandatory)]$Json)
     @(@(Get-VAProp $Json 'targets' @()) | Where-Object { $_ -and -not (Get-VAProp $_ 'enabled' $true) -and -not (Test-VAExampleTarget $_) } |
             ForEach-Object { "$(Get-VAProp $_ 'name')" })
+}
+
+function Get-VASetupScope {
+    <# What a target gets: a key of Get-VASetupSeverities, or 'custom' when "kinds" was set by hand. #>
+    param($Entry, [string]$Type)
+    $kinds = @(Get-VAProp $Entry 'kinds' @('*'))
+    if ($kinds.Count -eq 1 -and $kinds[0] -eq 'health') { return 'health' }
+    if ($kinds -notcontains '*') { return 'custom' }
+    $sev = "$(Get-VAProp $Entry 'minSeverity' $(if ($Type -in $script:VASetupMailTypes) { 'warning' } else { 'info' }))"
+    if ($sev -eq 'success') { 'info' } else { $sev }
+}
+
+function Set-VASetupScope {
+    <# Changes what an existing target gets. This replaces a "kinds" list set by hand. #>
+    param([Parameter(Mandatory)]$Json, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][ValidateSet('info', 'warning', 'critical', 'health')][string]$Scope)
+    $t = @(Get-VASetupTargets $Json | Where-Object Name -eq $Name)
+    if (-not $t) { throw "No target named '$Name'." }
+    $o = if ($t[0].InBlock) { $Json.discord } else { @($Json.targets | Where-Object { $_ -and "$(Get-VAProp $_ 'name')" -eq $Name -and (Get-VAProp $_ 'enabled' $true) })[0] }
+    if ($Scope -eq 'health') { $o | Add-Member kinds ([string[]]@('health')) -Force } else { $o.PSObject.Properties.Remove('kinds') }
+    $o | Add-Member minSeverity $(if ($Scope -eq 'health') { 'warning' } else { $Scope }) -Force
 }
 
 function Get-VAFreeTargetName {
@@ -100,7 +121,9 @@ function Test-VASetupDiscordName {
 function Add-VASetupTarget {
     <# Adds a target to the parsed config. Extra options (tokenFile...) come in $Options. Returns its name. #>
     param([Parameter(Mandatory)]$Json, [Parameter(Mandatory)][string]$Type, [string]$Name, [Parameter(Mandatory)][string]$Url,
-        [ValidateSet('info', 'warning', 'critical')][string]$MinSeverity = 'info', [hashtable]$Options = @{})
+        [ValidateSet('info', 'warning', 'critical', 'health')][string]$MinSeverity = 'info', [hashtable]$Options = @{})
+    $health = $MinSeverity -eq 'health'   # see Get-VASetupScope
+    if ($health) { $MinSeverity = 'warning'; $Options = $Options.Clone(); $Options['kinds'] = [string[]]@('health') }
     if (-not $Name) { $Name = Get-VAFreeTargetName $Json $Type }
     $problem = Test-VASetupTarget -Json $Json -Type $Type -Name $Name -Url $Url
     if ($problem) { throw $problem }
@@ -117,6 +140,7 @@ function Add-VASetupTarget {
         $d | Add-Member webhookUrl $Url -Force
         if ($MinSeverity -ne 'info') { $d | Add-Member minSeverity $MinSeverity -Force }
         elseif ($d.PSObject.Properties['minSeverity']) { $d.PSObject.Properties.Remove('minSeverity') }
+        if (-not $health -and (Get-VASetupScope $d 'discord') -eq 'health') { $d.PSObject.Properties.Remove('kinds') }   # left from an earlier target
         foreach ($k in $Options.Keys) { $d | Add-Member $k $Options[$k] -Force }
         return $Name
     }
@@ -223,7 +247,7 @@ function Set-VASetupDigestTargets {
 function ConvertFrom-VATargetSpec {
     <# "-Target" values: "discord=https://...", "teams:ops=https://...", "webhook:n8n@warning=https://...". #>
     param([Parameter(Mandatory)][string]$Spec)
-    if ($Spec -notmatch '^\s*(?<type>[a-z]+)(?::(?<name>[\w.-]+))?(?:@(?<sev>info|warning|critical))?\s*=\s*(?<url>\S+)\s*$') {
+    if ($Spec -notmatch '^\s*(?<type>[a-z]+)(?::(?<name>[\w.-]+))?(?:@(?<sev>info|warning|critical|health))?\s*=\s*(?<url>\S+)\s*$') {
         throw "Can't read -Target '$Spec'. Use type[:name][@severity]=url, e.g. teams:ops@warning=https://..."
     }
     [pscustomobject]@{ Type = $Matches['type']; Name = "$($Matches['name'])"; MinSeverity = $(if ($Matches['sev']) { $Matches['sev'] } else { 'info' }); Url = $Matches['url'] }

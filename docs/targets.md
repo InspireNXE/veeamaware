@@ -29,6 +29,10 @@ A target with a setting that can't work (a bad URL, an unknown type, a missing s
 | `includeDeferred` | `false` | Also send sessions that routing sends to the digest, as they finish |
 | `enabled` | `true` | Also works on the top-level `discord` block |
 
+In the installer, **Targets → w** changes what a target gets: everything, warnings and failures, failures only, or only server health.
+
+**Only stopped services, stuck jobs and a failing watcher:** choose *Only server health*, or set `"kinds": ["health"]` and `"minSeverity": "warning"`. Such a target gets no job reports, security or storage alerts, or digests.
+
 ## More than one channel
 
 Add as many targets as you like, of any type, each with a unique `name`. For example, a second Discord channel that only gets failures and pings the on-call role:

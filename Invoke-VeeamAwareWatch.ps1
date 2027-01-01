@@ -76,7 +76,8 @@ $outages = @{}   # target name -> times unreachable in a row (Send-VAEvent skips
 $deliver = {
     param($e)
     if ("$(Get-VAProp $e.details 'check' '')" -eq 'flapping') { Write-VALog "Flapping: $($e.title)" -Level Warning }
-    $script:sent += Send-VAEvent -Config $config -Event $e -WhatIf:$WhatIf -Outages $outages -Track
+    $only = if ($e.Contains('onlyTargets')) { @($e['onlyTargets']) } else { @() }
+    $script:sent += Send-VAEvent -Config $config -Event $e -OnlyTargets $only -WhatIf:$WhatIf -Outages $outages -Track
 }
 
 function Send-WatchEvent($Evt) {
@@ -186,8 +187,13 @@ try {
         # Running sessions are what can be stuck, so no state filter here.
         $r = Update-VAStuckSessions -Settings $hs.sessions -Sessions @($sessions | Where-Object { Test-VAReportableSession $_ -AnyState }) `
             -Health $health -Now $now -Quiet:$quiet.Quiet -TypicalDuration $typical -Timing (Get-VAHealthTiming $hs 'sessions')
-        foreach ($e in $r.Events) { Write-VALog "Session appears stuck: $($e.details.jobName) ($($e.details.reason))" -Level Warning }
-        Send-HealthEvents $r.Events $snap
+        $toSend = @(foreach ($e in $r.Events) {
+                if ($e.details.check -ne 'stuckEnded') { Write-VALog "Session appears stuck: $($e.details.jobName) ($($e.details.reason))" -Level Warning; $e; continue }
+                Write-VALog $e.title
+                $e['onlyTargets'] = @(Get-VAStuckEndedTargets -Config $config -Event $e -Session ($sessions | Where-Object { "$($_.id)" -eq $e.details.sessionId } | Select-Object -First 1))
+                if ($e['onlyTargets'].Count) { $e }   # none: the job's own report tells everyone
+            })
+        Send-HealthEvents $toSend $snap
     }
     if ($w.missedSessions) {
         foreach ($s in @($sessions | Where-Object { Test-VAReportableSession $_ })) {

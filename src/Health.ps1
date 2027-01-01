@@ -638,8 +638,9 @@ function Update-VAStuckSessions {
         $prev = if ($Health.sessionProgress.Contains($id)) { $Health.sessionProgress[$id] } else { $null }
         $changedAt = if ($prev -and "$($prev['p'])" -eq $sig -and $prev['at']) { $prev['at'] } else { Get-VAIso $Now }
         $entry = [ordered]@{ p = $sig; at = $changedAt }
-        # t: typical seconds (-1 = not known); ra/rn: when the alert or last reminder went out, reminders sent
-        foreach ($k in 't', 'ra', 'rn') { if ($prev -and $prev.Contains($k)) { $entry[$k] = $prev[$k] } }
+        # t: typical seconds (-1 = not known); ra/rn: when the alert or last reminder went out, reminders sent;
+        # n/j/s: job name, job id and start, for the all-clear once the session is gone
+        foreach ($k in 't', 'ra', 'rn', 'n', 'j', 's') { if ($prev -and $prev.Contains($k)) { $entry[$k] = $prev[$k] } }
         $progress[$id] = $entry
         if ($Quiet) { continue }
 
@@ -648,6 +649,7 @@ function Update-VAStuckSessions {
         $elapsed = $Now - $start
         $stalled = $Now - (ConvertTo-VADate $changedAt)
         if ($alerted -contains $id) {
+            $entry.n = "$($s.name)"; $entry.j = "$($s.jobId)"; $entry.s = Get-VAIso $start
             if (-not $entry.Contains('ra') -or -not $entry['ra']) { $entry.ra = Get-VAIso $Now; $entry.rn = 0 }
             elseif (Test-VAReminderDue $Timing $entry['ra'] $Now) {
                 $entry.rn = [int]$entry['rn'] + 1; $entry.ra = Get-VAIso $Now
@@ -673,7 +675,16 @@ function Update-VAStuckSessions {
         if ($reason) {
             $events.Add((New-VAStuckSessionEvent -Session $s -Reason $reason -Elapsed $elapsed -LimitHours $limit -Typical $typical -Stalled $stalled))
             $alerted += $id; $entry.ra = Get-VAIso $Now; $entry.rn = 0
+            $entry.n = "$($s.name)"; $entry.j = "$($s.jobId)"; $entry.s = Get-VAIso $start
         }
+    }
+    # Alerted sessions that ended since the last run. One that still runs but is no longer watched (now idle, or
+    # excluded meanwhile) is dropped without a word: nothing about it is known to be fine.
+    foreach ($id in @($alerted | Where-Object { -not $progress.Contains($_) })) {
+        $s = $Sessions | Where-Object { $_ -and "$($_.id)" -eq $id } | Select-Object -First 1
+        $old = if ($Health.sessionProgress.Contains($id)) { $Health.sessionProgress[$id] } else { @{} }
+        if (($s -and "$($s.state)" -ne 'Stopped') -or (-not $s -and -not $old['n'])) { continue }
+        $events.Add((New-VAStuckEndedEvent -Id $id -Session $s -Name $old['n'] -JobId $old['j'] -Start $old['s'] -Now $Now))
     }
     $Health.sessionProgress = $progress
     # Every alerted id, taken before the finished ones are pruned. A new array, so a snapshot can roll it back.
@@ -879,6 +890,45 @@ function New-VAStuckSessionEvent {
         -Details ([ordered]@{ check = 'stuckSession'; reason = $Reason; reminder = $Reminder; sessionId = "$($s.id)"; jobId = "$($s.jobId)"; jobName = "$($s.name)"
             state = "$($s.state)"; startedAt = ConvertTo-VAIsoTime $s.creationTime; elapsedSeconds = [int]$Elapsed.TotalSeconds
             limitHours = $LimitHours; progressPercent = $pct; noProgressSeconds = [int]$Stalled.TotalSeconds })
+}
+
+function New-VAStuckEndedEvent {
+    <# The all-clear for a stuck alert: the session ended, with any result. $Session is $null when VBR no longer lists it. #>
+    param([Parameter(Mandatory)][string]$Id, $Session, [string]$Name, [string]$JobId, $Start, [datetimeoffset]$Now = [datetimeoffset]::UtcNow)
+    if ($Session) { $Name = "$($Session.name)"; $JobId = "$($Session.jobId)"; $Start = $Session.creationTime }
+    $result = if ($Session) { "$(Get-VAProp $Session 'result.result' '')" } else { '' }
+    $from = ConvertTo-VADate $Start
+    $to = if ($Session) { ConvertTo-VADate (Get-VAProp $Session 'endTime') }
+    $took = if ($from -and $to -and $to -gt $from) { Format-VADuration ($to - $from) }
+    $status = Get-VAReportStatus $result
+    $how = if ($result) { "finished: $($result.ToLowerInvariant())" } else { 'no longer running' }
+    $report = New-VAReport -Header "$(if ($Session) { "$(Get-VAFriendlyType "$($Session.sessionType)") job" } else { 'Job' })" -Title $Name -Status $status `
+        -Icon (Get-VAStatusInfo $result).Emoji -Label 'NO LONGER STUCK' `
+        -Summary @($how; $(if ($to) { New-VARangePart $from $to 'f' 'f' }); $(if ($took) { "took $took" })) `
+        -Quotes @(if ($status -eq 'failed' -and (Get-VAProp $Session 'result.message')) { [ordered]@{ text = Limit-VAText ("$($Session.result.message)" -replace '\s+', ' ') 400 } }) -Timestamp $Now
+    $key = if ($JobId -and $JobId -ne '00000000-0000-0000-0000-000000000000') { $JobId } else { $Name }
+    New-VAEvent -Kind health -Severity success -Status 'StuckEnded' -Title "$Name is no longer stuck ($how)" -Text "Job '$Name' is no longer stuck: $how$(if ($took) { " after $took" })." `
+        -Fingerprint (Get-VAFingerprint 'job' $key) -Resolved -Report $report `
+        -Details ([ordered]@{ check = 'stuckEnded'; sessionId = $Id; jobId = $JobId; jobName = $Name; result = $result })
+}
+
+function Get-VAStuckEndedTargets {
+    <#
+    Who gets the all-clear: targets that took the stuck alert, and that the job's own report won't reach. A target that
+    gets job reports would otherwise hear it twice.
+    #>
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Event, $Session)
+    $alert = New-VAEvent -Kind health -Severity warning -Title 'stuck' -Report $Event.report
+    $own = $null
+    if ($Session) {
+        $route = Get-VASessionRoute -Config $Config -Session $Session
+        $severity = Get-VAResultSeverity "$(Get-VAProp $Session 'result.result' '')"
+        if ($route.Mode -ne 'off') { $own = New-VAEvent -Kind session -Severity $severity -Title 'report' -Report $Event.report -Resolved:($severity -eq 'success') -Deferred:($route.Mode -eq 'digest') }
+    }
+    @(Get-VATargets $Config | Where-Object {
+            (Test-VATargetWants -Config $Config -Target $_ -Event $alert) -and (Test-VATargetWants -Config $Config -Target $_ -Event $Event) -and
+            -not ($own -and (Test-VATargetWants -Config $Config -Target $_ -Event $own))
+        } | ForEach-Object { "$($_.name)" })
 }
 
 function New-VAWatcherAlertEvent {

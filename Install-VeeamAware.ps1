@@ -91,7 +91,7 @@ foreach ($s in $specs) {
 # Guided setup. A first install walks through the main settings; a re-run shows a menu of everything with the
 # current values, and every prompt defaults to what is set now (Enter keeps it). Colours: src\Setup.ps1
 # "Installer console style".
-$sevShort = @{ info = 'everything'; warning = 'warnings and failures'; critical = 'failures only' }
+$sevShort = @{ info = 'everything'; warning = 'warnings and failures'; critical = 'failures only'; health = 'only server health'; custom = 'set by hand (kinds)' }
 function Show-Targets {
     $list = @(Get-VASetupTargets $json)
     if (-not $list) { Write-VAHint 'No notification targets yet.'; return $list }
@@ -100,7 +100,7 @@ function Show-Targets {
         Write-Host ('{0,-12} ' -f $list[$i].Name) -NoNewline
         Write-Host ('{0,-8} ' -f $list[$i].Type) -NoNewline -ForegroundColor DarkGray
         Write-Host ('{0,-28} ' -f (Limit-VAText (Format-VAMaskedUrl $list[$i].Url) 28)) -NoNewline -ForegroundColor DarkGray
-        Write-Host $sevShort[$list[$i].MinSeverity] -ForegroundColor Green
+        Write-Host $sevShort[$list[$i].Scope] -ForegroundColor Green
     }
     return $list
 }
@@ -264,6 +264,12 @@ function Read-M365Options([string]$SecretName) {
     if ($o['secret']) { $o.secretFile = "secrets\$SecretName-secret.json" }
     return $o
 }
+function Read-Scope([string]$Current, [switch]$Existing) {
+    <# What a target gets: a key of Get-VASetupSeverities. -Existing marks the choice that is set now. #>
+    $sevs = @((Get-VASetupSeverities).Keys)
+    for ($i = 0; $i -lt $sevs.Count; $i++) { Write-VAOption ($i + 1) (Get-VASetupSeverities)[$sevs[$i]] -Current:($Existing -and $sevs[$i] -eq $Current) }
+    $sevs[[int](Read-Choice 'Send' @(1..$sevs.Count | ForEach-Object { "$_" }) "$([Math]::Max(0, $sevs.IndexOf($Current)) + 1)") - 1]
+}
 function Read-NewTarget {
     $types = @((Get-VASetupTypes).Keys)
     Write-Host ''
@@ -307,9 +313,7 @@ function Read-NewTarget {
         $options.username = $as
     }
     Write-Host ''
-    $sevs = @((Get-VASetupSeverities).Keys)
-    for ($i = 0; $i -lt $sevs.Count; $i++) { Write-VAOption ($i + 1) (Get-VASetupSeverities)[$sevs[$i]] }
-    $sev = $sevs[[int](Read-Choice 'Send' @('1', '2', '3') $(if ($type -in 'email', 'm365') { '2' } else { '1' })) - 1]   # a mail per good job gets ignored
+    $sev = Read-Scope $(if ($type -in 'email', 'm365') { 'warning' } else { 'info' })   # a mail per good job gets ignored
     if ($type -eq 'webhook') {
         foreach ($s in @(@{ Key = 'tokenFile'; Prompt = 'Bearer token'; File = "$name-token.json" }, @{ Key = 'signingSecretFile'; Prompt = 'HMAC signing secret'; File = "$name-hmac.json" })) {
             Write-Host "  $($s.Prompt)" -NoNewline; Write-Host ' (blank for none)' -NoNewline -ForegroundColor DarkGray; Write-Host ': ' -NoNewline
@@ -358,10 +362,11 @@ function Edit-Targets {
         else {
             $discords = @($list | Where-Object Type -eq 'discord')
             Write-VAOption 'a' 'add another'
+            Write-VAOption 'w' 'change what one gets'
             Write-VAOption 'r' 'remove one'
             if ($discords) { Write-VAOption 'm' 'who a Discord target pings' }
             Write-VAOption 'd' 'done'
-            $choice = Read-Choice 'Choice' (@('a', 'r', 'd') + @(if ($discords) { 'm' })) 'd'
+            $choice = Read-Choice 'Choice' (@('a', 'w', 'r', 'd') + @(if ($discords) { 'm' })) 'd'
         }
         if ($choice -in 'n', 'd') { return }
         if ($choice -in 'y', 'a') { Read-NewTarget | Out-Null; continue }
@@ -371,6 +376,16 @@ function Edit-Targets {
                 $list[[int]$n - 1].Name
             }
             Edit-Mentions $pick; continue
+        }
+        if ($choice -eq 'w') {
+            $i = if ($list.Count -eq 1) { 0 } else { [int](Read-Choice 'Which number' @(1..$list.Count | ForEach-Object { "$_" }) '') - 1 }
+            if ($list[$i].Scope -eq 'custom') {
+                Write-VAHint "'$($list[$i].Name)' has its own list of kinds in config.json; a choice here replaces it."
+                if (-not (Read-YesNo 'Replace it' $false)) { continue }
+            }
+            $scope = Read-Scope $(if ($list[$i].Scope -eq 'custom') { $list[$i].MinSeverity } else { $list[$i].Scope }) -Existing:($list[$i].Scope -ne 'custom')
+            if ($scope -ne $list[$i].Scope) { Set-VASetupScope -Json $json -Name $list[$i].Name -Scope $scope; Write-VADone "'$($list[$i].Name)' now gets: $($sevShort[$scope])." }
+            continue
         }
         $n = Read-Choice 'Remove which number' @(1..$list.Count | ForEach-Object { "$_" }) ''
         $script:removedSecrets += @(Get-VASetupSecretFiles $json -Name $list[[int]$n - 1].Name)

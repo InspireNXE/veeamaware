@@ -12,8 +12,8 @@ pwsh -File .\tools\Send-HealthPreview.ps1 -WhatIf                  # build only,
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('down', 'downMany', 'reminder', 'recovered', 'started', 'stuck', 'watcher', 'watcherRecovered', 'updated')]
-    [string[]]$Card = @('down', 'downMany', 'reminder', 'recovered', 'started', 'stuck', 'watcher', 'watcherRecovered', 'updated'),
+    [ValidateSet('down', 'downMany', 'reminder', 'recovered', 'started', 'stuck', 'stuckEnded', 'watcher', 'watcherRecovered', 'updated')]
+    [string[]]$Card = @('down', 'downMany', 'reminder', 'recovered', 'started', 'stuck', 'stuckEnded', 'watcher', 'watcherRecovered', 'updated'),
     [string[]]$Target, [string]$ConfigPath, [switch]$WhatIf
 )
 
@@ -43,6 +43,7 @@ $build = @{
             progress = [pscustomobject]@{ progressPercent = 37; processedSize = 412316860416 } }
         New-VAStuckSessionEvent -Session $s -Reason 'stalled' -Elapsed ([timespan]::FromMinutes(410)) -LimitHours 6 -Typical ([timespan]::FromMinutes(95)) -Stalled ([timespan]::FromMinutes(250))
     }
+    stuckEnded       = { New-VAStuckEndedEvent -Id 'sample' -Name 'Sample Backup Job (preview)' -Start (& $iso 480) -Now $now }
     watcher          = { New-VAWatcherAlertEvent -Failures 3 -Since (& $iso 15) -LastError 'Cannot connect to the local Veeam backup server (sample)' -LastGood (& $iso 20) -Now $now }
     watcherRecovered = { New-VAWatcherAlertEvent -Recovered -Failures 4 -Since (& $iso 25) -Now $now }
     updated          = { New-VAVersionChangeEvent -From '13.1.0.411' -To '13.1.1.000' }

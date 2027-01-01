@@ -154,7 +154,7 @@ pwsh -File C:\VeeamAware\tools\New-SampleCards.ps1 -Send
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/inspirenxe/veeamaware/main/install.ps1))) -Channel preview -Path D:\VeeamAware
 ```
 
-**Unattended.** Pass targets as `type[:name][@severity]=url`:
+**Unattended.** Pass targets as `type[:name][@severity]=url`, where the severity is `info`, `warning`, `critical` or `health` (only server health):
 
 ```powershell
 .\Install-VeeamAware.ps1 -NoPrompt -Target discord=https://discord.com/api/webhooks/…, teams:ops@warning=https://…

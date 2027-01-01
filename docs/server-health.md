@@ -67,7 +67,7 @@ Off by default. VeeamAware can start a stopped service again and send a **Stoppe
 - Never before 2 hours (`minHours`), and 12 hours for a job with no history (`hours`).
 - Per-job limits: `jobs`, e.g. `[{ "job": "File server*", "hours": 24 }]`. These apply as given, even under `minHours`. Skip jobs with `excludeJobs`.
 - Backup copy and idle sessions are skipped, since they stay open by design.
-- The alert shares the job's fingerprint, so the job's own report resolves it when a success is sent right away. A success routed to a digest does not.
+- When the job ends, the job's own report follows as usual. Targets that got the alert but don't get that report (it only goes to the digest, or the target takes no job reports) get a **No longer stuck** message instead, whatever the result. Both share the job's fingerprint, so they close the same incident.
 
 ### Watcher
 
