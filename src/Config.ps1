@@ -98,6 +98,15 @@ function Get-VADefaultConfig {
                     exclude        = @()
                     required       = @('VeeamBackupSvc')   # always checked; "Missing" when not installed
                     notifyRecovery = $true
+                    # Start a stopped service again (automatic-start services only; see src\Health.ps1).
+                    autoStart      = [ordered]@{
+                        mode         = 'off'   # off | crashed (ended with an error or failed to start) | any
+                        afterMinutes = 5       # down this long before the first try
+                        maxAttempts  = 2       # tries per outage
+                        maxPerDay    = 3       # tries per service in 24 hours, so a crash loop ends
+                        # Veeam tools that stop the services themselves (best guess at their names; docs say use maintenance mode)
+                        holdWhileRunning = @('*Veeam*DBConfig*', '*Veeam*Config*Restore*')
+                    }
                 }
                 sessions = [ordered]@{
                     enabled           = $true
@@ -201,6 +210,19 @@ function Repair-VAConfigValues {
     if (-not $Prefix -and $Config.logging -is [System.Collections.IDictionary] -and "$($Config.logging.level)" -notin 'Debug', 'Info', 'Warning', 'Error') {
         $was = $Config.logging.level; $Config.logging.level = 'Info'
         "logging.level must be Debug, Info, Warning or Error (got '$was'); using Info."
+    }
+    if (-not $Prefix) {
+        # Anything but a known mode counts as off: a typo must never start services.
+        $auto = Get-VAProp $Config 'watch.health.services.autoStart'
+        if ($null -ne $auto -and "$(Get-VAProp $auto 'mode' 'off')" -notin 'off', 'crashed', 'any') {
+            $was = Get-VAProp $auto 'mode' $auto
+            $Config.watch.health.services.autoStart = $Default.watch.health.services.autoStart
+            "watch.health.services.autoStart.mode must be off, crashed or any (got '$was'); using off."
+        }
+        elseif ($null -ne $auto -and $auto -isnot [System.Collections.IDictionary]) {
+            $Config.watch.health.services.autoStart = $Default.watch.health.services.autoStart
+            'watch.health.services.autoStart must be { "mode": "off" | "crashed" | "any" }; using off.'
+        }
     }
 }
 

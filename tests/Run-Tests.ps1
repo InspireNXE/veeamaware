@@ -2376,6 +2376,285 @@ It 'watcher: a healthy digest-only target does not keep the session loop going' 
     Assert-Eq @((Get-SandboxState).notifiedSessions).Count 0
 }
 
+# ---- Starting stopped services ------------------------------------------------------------------------------
+function New-StartCase([string]$Mode = 'any', [double]$DownMinutes = 10, $Tries = @(), [string]$Status = 'Stopped', [string]$StartType = 'Automatic', [string[]]$Names = @('VeeamMountSvc')) {
+    $set = (Get-VADefaultConfig).watch.health.services; $set.autoStart.mode = $Mode
+    $h = New-VAHealthState
+    $svcs = @(foreach ($n in $Names) {
+            $h.serviceDownSince[$n] = Get-VAIso $t0.AddMinutes(-$DownMinutes)
+            if (@($Tries).Count) { $h.serviceStarts[$n] = [ordered]@{ tries = @($Tries | ForEach-Object { Get-VAIso $t0.AddMinutes(-$_) }); error = $null; since = $null; why = $null; pending = $false } }
+            $s = New-Svc $n $Status; $s.StartType = $StartType; $s
+        })
+    @{ Settings = $set; Health = $h; Services = $svcs }
+}
+function Invoke-StartCase($Case, [hashtable]$With = @{}) {
+    $a = @{ Settings = $Case.Settings; Services = $Case.Services; Health = $Case.Health; Now = $t0; Start = { } }
+    foreach ($k in $With.Keys) { $a[$k] = $With[$k] }
+    Invoke-VAServiceStarts @a
+}
+function Get-StartTried($Case, [hashtable]$With = @{}) { (Invoke-StartCase $Case $With).Tried -join ',' }
+It 'service start: off by default, and a mode it does not know counts as off' {
+    Assert-Eq (Get-VADefaultConfig).watch.health.services.autoStart.mode 'off'
+    Assert-Eq (Get-StartTried (New-StartCase 'off')) ''
+    $p = Join-Path $tmp 'autostart.json'
+    foreach ($bad in '{ "mode": "yes" }', '"any"', 'true') {
+        "{ `"discord`": { `"webhookUrl`": `"https://discord.com/api/webhooks/1/abc`" }, `"watch`": { `"health`": { `"services`": { `"autoStart`": $bad } } } }" | Set-Content $p
+        Assert-Eq (Get-VAConfig -Path $p).watch.health.services.autoStart.mode 'off'
+        Assert (@(Get-VAConfigWarnings) -match 'autoStart').Count "no warning for $bad"
+    }
+}
+It 'service start: only stopped automatic services, after afterMinutes' {
+    Assert-Eq (Get-StartTried (New-StartCase)) 'VeeamMountSvc'
+    Assert-Eq (Get-StartTried (New-StartCase -DownMinutes 4.9)) 'VeeamMountSvc'   # a run that came a few seconds early
+    Assert-Eq (Get-StartTried (New-StartCase -DownMinutes 4)) ''
+    foreach ($s in 'StartPending', 'Paused', 'Missing', 'Running') { Assert-Eq (Get-StartTried (New-StartCase -Status $s)) '' }
+    foreach ($s in 'Manual', 'Disabled') { Assert-Eq (Get-StartTried (New-StartCase -StartType $s)) '' }
+    $c = New-StartCase; $c.Health.serviceDownSince.Clear()
+    Assert-Eq (Get-StartTried $c) ''
+}
+It 'service start: maxAttempts per outage and maxPerDay in 24 hours, and the alert says when they stop it' {
+    Assert-Eq (Get-StartTried (New-StartCase -DownMinutes 20 -Tries 10)) 'VeeamMountSvc'
+    Assert-Eq (Get-StartTried (New-StartCase -DownMinutes 20 -Tries 15, 10)) ''
+    Assert-Eq (Get-StartTried (New-StartCase -Tries 1700, 1600, 1500)) 'VeeamMountSvc'
+    $r = Invoke-StartCase (New-StartCase -Tries 300, 200, 100)
+    Assert-Eq $r.Tried.Count 0; Assert ($r.Notes['VeeamMountSvc'] -match '3 times in 24 hours')
+}
+It 'service start: "crashed" goes by the exit code Windows keeps' {
+    $code = { param($c) @{ ExitCode = { $c }.GetNewClosure() } }
+    foreach ($failed in 1067, 1053, 50) { Assert-Eq (Get-StartTried (New-StartCase 'crashed') (& $code $failed)) 'VeeamMountSvc' }
+    Assert-Eq (Get-StartTried (New-StartCase 'crashed') @{ ExitCode = { 1077 }; FailedStart = { $true } }) 'VeeamMountSvc'   # failed at boot
+    foreach ($case in @(0, 'without an error'), @(1077, 'since the last boot'), @($null, 'no exit code')) {
+        $r = Invoke-StartCase (New-StartCase 'crashed') (& $code $case[0])
+        Assert-Eq $r.Tried.Count 0; Assert ($r.Notes['VeeamMountSvc'] -match $case[1]) "$($r.Notes['VeeamMountSvc'])"
+    }
+    Assert-Eq (Get-StartTried (New-StartCase 'crashed') @{ ExitCode = { throw 'no access' } }) ''
+    Assert-Eq (Get-StartTried (New-StartCase 'any') (& $code 0)) 'VeeamMountSvc'
+}
+It 'service start: the real exit code and dependency lookups work on this machine' {
+    $s = Get-CimInstance Win32_Service | Where-Object State -eq 'Stopped' | Select-Object -First 1
+    Assert-Eq (Get-VAServiceExitCode ([pscustomobject]@{ Name = $s.Name })) $s.ExitCode
+    Assert ($null -eq (Get-VAServiceExitCode ([pscustomobject]@{ Name = "No'Such\Svc" })))
+    $null = Get-VAStoppedDependency ([pscustomobject]@{ Name = 'Winmgmt' })
+    Assert (-not (Get-VAServiceFailedStart ([pscustomobject]@{ Name = 'NoSuchSvc'; DisplayName = 'No Such Service' })))
+    Assert ((Get-VAUptime).TotalSeconds -gt 0)
+}
+It 'service start: a failed start at boot is recognised for the right service' {
+    $svc = [pscustomobject]@{ Name = 'VeeamMountSvc'; DisplayName = 'Veeam Mount Service' }
+    $ev = { param([string[]]$v) [pscustomobject]@{ Properties = @($v | ForEach-Object { [pscustomobject]@{ Value = $_ } }) } }
+    Assert (Get-VAServiceFailedStart $svc -Events @(& $ev 'Veeam Mount Service', '%%1053'))
+    Assert (-not (Get-VAServiceFailedStart $svc -Events @(& $ev 'Veeam Backup Service', 'Veeam Mount Service', '%%1068'))) 'it was only what another one waited for'
+    Assert (-not (Get-VAServiceFailedStart $svc -Events @()))
+}
+It 'service start: finds a stopped dependency, also an indirect one, but not an on-demand one' {
+    $dep = { param($n, $st = 'Running', $type = 'Automatic') [pscustomobject]@{ Name = $n; DisplayName = "D $n"; Status = $st; StartType = $type } }
+    $tree = @{ A = @((& $dep 'B'), (& $dep 'M' 'Stopped' 'Manual')); B = @(& $dep 'C' 'Stopped'); M = @(); C = @(); N = $null; L = @(& $dep 'L') }
+    $look = { param($n) if (-not $tree.ContainsKey($n)) { throw "no service $n" }; [pscustomobject]@{ ServicesDependedOn = $tree[$n] } }
+    Assert-Eq (Get-VAStoppedDependency ([pscustomobject]@{ Name = 'A' }) -Lookup $look) 'D C'
+    foreach ($n in 'N', 'M', 'L') { Assert-Eq (Get-VAStoppedDependency ([pscustomobject]@{ Name = $n }) -Lookup $look) '' }
+    $r = Invoke-StartCase (New-StartCase) @{ StoppedDependency = { throw 'was uninstalled' } }
+    Assert-Eq $r.Tried.Count 0; Assert ($r.Notes['VeeamMountSvc'] -match 'could not check')
+}
+It 'service start: one that needs another stopped service is left alone' {
+    foreach ($mode in 'any', 'crashed') {
+        $r = Invoke-StartCase (New-StartCase $mode) @{ ExitCode = { 1067 }; StoppedDependency = { 'Veeam Data Service' } }
+        Assert-Eq $r.Tried.Count 0; Assert ($r.Notes['VeeamMountSvc'] -match 'needs Veeam Data Service')
+    }
+}
+It 'service start: the database goes first, and while it is down the others keep their tries' {
+    $names = 'VeeamAgentSvc', 'VeeamBackupSvc', 'postgresql-x64-17'
+    Assert-Eq (Get-StartTried (New-StartCase -Names $names)) 'postgresql-x64-17,VeeamBackupSvc,VeeamAgentSvc'
+    $c = New-StartCase -Names $names
+    $r = Invoke-StartCase $c @{ Start = { param($s) if ($s.Name -like 'postgres*') { throw 'logon failure' } } }
+    Assert-Eq ($r.Tried -join ',') 'postgresql-x64-17'
+    Assert ($r.Notes['VeeamBackupSvc'] -match 'waiting for')
+    Assert (-not $c.Health.serviceStarts.Contains('VeeamBackupSvc')) 'a try was used up'
+}
+It 'service start: each try is saved before Windows is asked, and the run has a time limit' {
+    $c = New-StartCase -Names 'VeeamASvc', 'VeeamBSvc'; $log = [System.Collections.Generic.List[string]]::new()
+    $null = Invoke-StartCase $c @{ Save = { $log.Add("save$(@($c.Health.serviceStarts.Keys).Count)") }; Start = { param($s) $log.Add($s.Name) } }
+    Assert-Eq ($log -join ',') 'save1,VeeamASvc,save2,VeeamBSvc'
+    $r = Invoke-StartCase (New-StartCase -Names 'VeeamASvc', 'VeeamBSvc') @{ Start = { Start-Sleep -Milliseconds 60 }; BudgetSeconds = 0.05 }
+    Assert-Eq ($r.Tried -join ',') 'VeeamASvc'; Assert ($r.Notes['VeeamBSvc'] -match 'took long')
+    $script:asked = $false
+    foreach ($tries in @(), @(300)) {
+        $c = New-StartCase -Tries $tries
+        $r = Invoke-StartCase $c @{ Save = { throw 'state locked' }; Start = { $script:asked = $true } }
+        Assert (-not $script:asked) 'started without saving the try'
+        Assert-Eq $r.Tried.Count 0; Assert ($r.Notes['VeeamMountSvc'] -match 'could not be saved')
+        $left = @($c.Health.serviceStarts.Values | ForEach-Object { $_['tries']; if ($_['pending']) { 'pending' } })
+        Assert-Eq $left.Count $tries.Count
+    }
+}
+It 'service start: held during upgrades, installers, maintenance, Veeam tools and right after boot' {
+    $auto = (Get-VADefaultConfig).watch.health.services.autoStart
+    $sig = { param($i, $busy) [pscustomobject]@{ Installers = @($i | Where-Object { $_ }); MsiInProgress = [bool]$busy; MsiService = $false } }
+    $ok = @{ Auto = $auto; Quiet = [pscustomobject]@{ Quiet = $false; Reason = $null }; Signals = (& $sig); Uptime = [timespan]::FromDays(1); Processes = @('svchost') }
+    Assert-Eq (Get-VAServiceStartHold @ok) ''
+    foreach ($case in @('Quiet', [pscustomobject]@{ Quiet = $true; Reason = 'maintenance mode' }, 'maintenance'), @('Signals', (& $sig 'VeeamSetup.exe (1)'), 'installer running'),
+        @('Signals', (& $sig $null $true), 'Windows Installer'), @('Uptime', [timespan]::FromMinutes(9), '10 minutes'), @('Processes', @('Veeam.Backup.DBConfig'), 'DBConfig is running')) {
+        $a = $ok.Clone(); $a[$case[0]] = $case[1]
+        $hold = Get-VAServiceStartHold @a
+        Assert ($hold -match $case[2]) "$($case[0]): '$hold'"
+        $r = Invoke-StartCase (New-StartCase) @{ Hold = $hold }
+        Assert-Eq $r.Tried.Count 0; Assert ($r.Notes['VeeamMountSvc'] -like 'paused:*')
+    }
+}
+It 'service start: a slow start is reported once it runs, and a failed send can be retried' {
+    $c = New-StartCase; $null = Invoke-StartCase $c
+    $up = { param($min, [switch]$Quiet) @(Update-VAServiceStarts -Services $c.Services -Health $c.Health -Now $t0.AddMinutes($min) -Quiet:$Quiet) }
+    $c.Services[0].Status = 'StartPending'
+    Assert-Eq (& $up 0).Count 0
+    $c.Services[0].Status = 'Running'
+    Assert-Eq (& $up 5 -Quiet).Count 0   # maintenance began meanwhile: the card waits
+    $before = $c.Health.serviceStarts
+    $e = @(& $up 10)
+    Assert-Eq $e.Count 1; Assert-Eq $e[0].status 'ServiceStarted'; Assert $e[0].resolved; Assert-Eq $e[0].report.status 'warning'
+    Assert $before['VeeamMountSvc']['pending'] 'the snapshot was changed, so a failed send could not be retried'
+    Assert-Eq (& $up 15).Count 0
+}
+It 'service start: a repair by somebody else is never claimed' {
+    foreach ($accepted in $true, $false) {
+        $c = New-StartCase; $null = Invoke-StartCase $c @{ Start = { if (-not $accepted) { throw 'Access is denied' } } }
+        $null = Update-VAServiceStarts -Services $c.Services -Health $c.Health -Now $t0   # stopped again in the same pass
+        Assert-Eq $c.Services[0].StartNote "tried once: $(if ($accepted) { 'it stopped again right after starting' } else { 'Access is denied' })"
+        $c.Services[0].Status = 'Running'
+        Assert-Eq @(Update-VAServiceStarts -Services $c.Services -Health $c.Health -Now $t0.AddMinutes(5)).Count 0
+    }
+}
+It 'service start: several services make one card, and the normal alert says what was tried or why not' {
+    $c = New-StartCase -Names 'VeeamASvc', 'VeeamBSvc', 'VeeamCSvc'; $null = Invoke-StartCase $c
+    foreach ($s in $c.Services) { $s.Status = 'Running' }
+    $e = @(Update-VAServiceStarts -Services $c.Services -Health $c.Health -Now $t0)
+    Assert-Eq $e.Count 1; Assert-Eq @($e[0].details.services).Count 3
+    $one = New-VAServiceStartedEvent -Started @([pscustomobject]@{ Service = $c.Services[0]; Since = Get-VAIso $t0.AddMinutes(-7); Why = $null; Tries = 1 }) -Now $t0
+    foreach ($r in $e[0].report, $one.report) { Assert-DiscordLimits (ConvertTo-VADiscordEmbeds $r); $null = New-VATeamsPayload $r; Assert ((ConvertTo-VAPlainText $r) -match 'STARTED AGAIN') }
+    $c = New-StartCase -Names 'VeeamASvc', 'VeeamBSvc'
+    $null = Update-VAServiceStarts -Services $c.Services -Health $c.Health -Now $t0 -Notes @{ VeeamASvc = 'not tried: it was stopped without an error'; VeeamBSvc = 'paused: x' }
+    foreach ($down in @($c.Services[0]), $c.Services) {
+        $a = New-VAServiceAlertEvent -Down $down -New $down -Since @{ VeeamASvc = Get-VAIso $t0; VeeamBSvc = Get-VAIso $t0 } -Now $t0
+        Assert ((ConvertTo-VAPlainText $a.report) -match 'stopped without an error') 'the alert does not say why nothing was tried'
+    }
+}
+It 'service start: tries survive the state file' {
+    $c = New-StartCase; $null = Invoke-StartCase $c
+    $h = ConvertTo-VAHealthState ($c.Health | ConvertTo-Json -Depth 8 | ConvertFrom-Json -AsHashtable)
+    Assert-Eq (@($h.serviceStarts['VeeamMountSvc']['tries']) -join ',') (Get-VAIso $t0)
+    Assert $h.serviceStarts['VeeamMountSvc']['pending']
+    Assert-Eq (ConvertTo-VAHealthState @{ serviceStarts = @{ X = 'junk' } }).serviceStarts.Count 0
+}
+@'
+function Get-VAServiceSnapshot { param($Settings)
+    foreach ($s in @(Get-Mock services)) { if (Test-Path (Join-Path $script:VARoot "state\started-$($s.Name)")) { $s.Status = 'Running' }; $s } }
+function Start-VAService { param($Service)
+    if (Get-Mock die) { [Environment]::Exit(9) }
+    Set-Content (Join-Path $script:VARoot "state\started-$($Service.Name)") 'x' }
+function Get-VAServiceExitCode { param($Service) Get-Mock exitCode }
+function Get-VAStoppedDependency { param($Service) if (Get-Mock badLookup) { throw 'was uninstalled' } }
+function Get-VAServiceFailedStart { param($Service) $false }
+function Get-VAServiceStopReason { param($Service, $Since) }
+function Get-VAUptime { if (Get-Mock badUptime) { throw 'no uptime' }; [timespan]::FromDays(1) }
+'@ | Add-Content (Join-Path $e2e 'plugins\targets\zz-test.ps1')
+$startWatch = @{ health = @{ enabled = $true; sessions = @{ enabled = $false }; services = @{ autoStart = @{ mode = 'crashed' } } } }
+$startHealth = { @{ vbrVersion = '13.0.1'; serviceDownSince = @{ VeeamMountSvc = [datetimeoffset]::UtcNow.AddMinutes(-20).ToString('o') } } }
+$startFlag = Join-Path $e2e 'state\started-VeeamMountSvc'
+It 'watcher: starts a crashed service before it alerts; a card that fails to send goes out next time' {
+    $mock = @{ services = @(New-Svc 'VeeamMountSvc' 'Stopped'); exitCode = 1067 }
+    Set-Sandbox ($mock + @{ reject = @('*started again*') }) @{ health = (& $startHealth) } -Watch $startWatch
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    Assert (Test-Path $startFlag) "not started: $output"
+    Assert-Eq @(Get-Sent).Count 0
+    $mock | ConvertTo-Json -Depth 9 | Set-Content (Join-Path $e2e 'mock.json')
+    Assert-Eq (Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1') 0
+    $sent = @(Get-Sent)
+    Assert-Eq $sent.Count 1; Assert ($sent[0] -like 'health|True|*started again*') "$sent"
+    Assert-Eq @((Get-SandboxState).health.serviceStarts.VeeamMountSvc.tries).Count 1
+}
+It 'watcher: a run killed while starting a service has already counted the try' {
+    Set-Sandbox @{ services = @(New-Svc 'VeeamMountSvc' 'Stopped'); exitCode = 1067; die = $true } @{ health = (& $startHealth) } -Watch $startWatch
+    Assert-Eq (Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1') 9
+    Assert-Eq @((Get-SandboxState).health.serviceStarts.VeeamMountSvc.tries).Count 1
+}
+It 'watcher: trouble with starting services never costs the normal alert' {
+    foreach ($trouble in 'badLookup', 'badUptime') {
+        Set-Sandbox @{ services = @(New-Svc 'VeeamMountSvc' 'Stopped'); exitCode = 1067; $trouble = $true } @{ health = (& $startHealth) } -Watch $startWatch
+        $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+        Assert (-not (Test-Path $startFlag)) "started despite $trouble"
+        Assert-Eq @(@(Get-Sent) -like 'health|False|Not running*').Count 1
+    }
+}
+It 'watcher: starts nothing that was stopped cleanly, with -WhatIf, in maintenance or while off' {
+    $mock = @{ services = @(New-Svc 'VeeamMountSvc' 'Stopped'); exitCode = 1067 }
+    $off = @{ health = @{ enabled = $true; sessions = @{ enabled = $false } } }
+    $maint = (& $startHealth) + @{ maintenanceUntil = [datetimeoffset]::UtcNow.AddHours(1).ToString('o') }
+    foreach ($case in @(
+            @{ Name = 'clean stop'; Mock = @{ services = $mock.services; exitCode = 0 }; Alert = 1 }, @{ Name = '-WhatIf'; Args = '-WhatIf'; Alert = 0 }
+            @{ Name = 'maintenance'; Health = $maint; Alert = 0 }, @{ Name = 'off'; Watch = $off; Alert = 1 })) {
+        Set-Sandbox $(if ($case.Contains('Mock')) { $case.Mock } else { $mock }) @{ health = $(if ($case.Contains('Health')) { $case.Health } else { & $startHealth }) } -Watch $(if ($case.Contains('Watch')) { $case.Watch } else { $startWatch })
+        $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1' @(if ($case.Contains('Args')) { $case.Args })
+        Assert (-not (Test-Path $startFlag)) "started: $($case.Name)"
+        if ($case.Name -ne '-WhatIf') { Assert-Eq @(@(Get-Sent) -like 'health|False|Not running*').Count $case.Alert }
+    }
+}
+
+# ---- Questions about new features ---------------------------------------------------------------------------
+It 'new features: asked until answered, and only when they apply' {
+    $path = 'watch.health.services.autoStart.mode'
+    $j = '{ "watch": { "health": { "services": { "exclude": [] } } } }' | ConvertFrom-Json
+    Assert-Eq (@(Get-VANewFeatures $j).Path -join ',') $path
+    Set-VASetupValue $j $path 'off'
+    Assert-Eq @(Get-VANewFeatures $j).Count 0
+    Assert-Eq @(Get-VANewFeatures ('{}' | ConvertFrom-Json)).Count 1
+    foreach ($off in '{ "watch": { "health": { "enabled": false } } }', '{ "watch": { "health": { "services": { "enabled": false } } } }') {
+        Assert-Eq @(Get-VANewFeatures ($off | ConvertFrom-Json)).Count 0
+    }
+}
+It 'new features: every question has a real setting whose default is one of its answers' {
+    foreach ($f in @(Get-VANewFeatures ('{}' | ConvertFrom-Json))) {
+        $d = Get-VASetupValue ('{}' | ConvertFrom-Json) $f.Path
+        Assert (@($f.Options.Keys) -contains "$d") "$($f.Path): default '$d' is not an option"
+    }
+}
+It 'new features: the installer writes the answer, also when Enter keeps the default' {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'Install-VeeamAware.ps1'), [ref]$null, [ref]$null)
+    foreach ($n in 'Read-Choice', 'Read-Feature', 'Edit-NewFeatures') {
+        . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+    }
+    foreach ($case in @(@('', 'off'), @('2', 'crashed'), @('3', 'any'))) {
+        $answer = $case[0]
+        function Read-VAInput { param($Prompt, $Default, $Note) $answer }
+        $json = '{ "watch": { "health": { "enabled": true } } }' | ConvertFrom-Json
+        Edit-NewFeatures @(Get-VANewFeatures $json) 6>$null
+        Assert-Eq $json.watch.health.services.autoStart.mode $case[1]
+        Assert-Eq @(Get-VANewFeatures $json).Count 0
+    }
+}
+
+It 'new features: an update asks, gives up when nobody answers, and never touches other settings' {
+    $src = Get-Content -Raw (Join-Path $root 'Install-VeeamAware.ps1')
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
+    foreach ($n in 'Read-Choice', 'Read-Feature') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }
+    # The installer's own block, told that there is a console (the test run may not have one).
+    $block = [regex]::Match($src, '(?s)# 7\. New features.*?(?=# 8\. Done)').Value -replace '\[Environment\]::UserInteractive', '$console' -replace '-not \[Console\]::Is(In|Out)putRedirected', '$true'
+    $configPath = Join-Path $tmp 'ask.json'
+    $run = {
+        param($someone, $answer, $noPrompt = $false, $console = $true)
+        '{ "watch": { "intervalMinutes": 5 } }' | Set-Content $configPath
+        $json = Get-Content -Raw $configPath | ConvertFrom-Json
+        $Update = $true; $NoPrompt = $noPrompt
+        # While the question waits, somebody edits the file.
+        function Wait-FirstKey { '{ "watch": { "intervalMinutes": 7 } }' | Set-Content $configPath; $someone }
+        function Read-VAInput { if ($answer -eq 'throw') { throw 'NonInteractive' }; $answer }
+        . ([scriptblock]::Create($block)) 3>$null 6>$null
+        Get-Content -Raw $configPath | ConvertFrom-Json
+    }
+    $j = & $run $true '2'
+    Assert-Eq $j.watch.health.services.autoStart.mode 'crashed'; Assert-Eq $j.watch.intervalMinutes 7
+    foreach ($case in @($false, '2'), @($true, 'throw'), @($true, '2', $true), @($true, '2', $false, $false)) {
+        $j = & $run @case
+        Assert-Eq @(Get-VANewFeatures $j).Count 1
+    }
+}
+
 Write-Host 'Updates'
 It 'orders versions, pre-releases before their release' {
     Assert-Eq (Compare-VAVersion 'v0.3.0' '0.2.9') 1

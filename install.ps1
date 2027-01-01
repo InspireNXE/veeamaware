@@ -24,7 +24,7 @@ param(
     [ValidateSet('', 'stable', 'preview')][string]$Channel = '',   # default: the installed copy's channel, else stable
     [string]$Tag,                         # a release tag (v0.1.3) or a branch name (main) instead of the newest release
     [string]$Repository = 'inspirenxe/veeamaware',
-    [switch]$Update,                      # no prompts, no test message (used by Update-VeeamAware.ps1)
+    [switch]$Update,                      # asks only about new features, no test message (used by Update-VeeamAware.ps1)
     [string[]]$InstallerArguments = @()
 )
 

@@ -111,10 +111,39 @@ if ($hs.enabled) {
         $services = if ($hs.services.enabled) { @(Get-VAServiceSnapshot $hs.services) } else { @() }
         $servicesDown = @($services | Where-Object { $_.Status -ne 'Running' }).Count -gt 0
         $snap = Get-HealthSnapshot 'vbrVersion'   # a lost version-change card is retried; quietUntil stays so the upgrade still settles
-        $quiet = Update-VAQuietState -Settings $hs -Signals (Get-VAUpgradeSignals $hs.upgrade) -Health $health -Now $now -ServicesDown $servicesDown
+        $signals = Get-VAUpgradeSignals $hs.upgrade
+        $quiet = Update-VAQuietState -Settings $hs -Signals $signals -Health $health -Now $now -ServicesDown $servicesDown
         if ($quiet.Quiet) { Write-VALog "Health alerts quiet: $($quiet.Reason)" }
         Send-HealthEvents $quiet.Events $snap
         if ($hs.services.enabled) {
+            # Start stopped services first (services.autoStart), so one that comes straight back needs no "stopped"
+            # alert. $servicesDown keeps its value: VBR may need a moment after its services are up.
+            # An optional extra: whatever goes wrong in here, the normal alert below still has to go out.
+            $auto = Get-VAProp $hs.services 'autoStart'
+            $startNotes = @{}
+            if ("$(Get-VAProp $auto 'mode' 'off')" -ne 'off' -and $servicesDown) {
+                try {
+                    $holdArgs = @{ Auto = $auto; Quiet = $quiet; Signals = $signals; Uptime = Get-VAUptime
+                        Processes = @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object ProcessName | Select-Object -Unique) }
+                    $startArgs = @{
+                        Settings = $hs.services; Services = $services; Health = $health; Now = $now
+                        Hold     = if ($WhatIf) { 'this is a -WhatIf run' } else { Get-VAServiceStartHold @holdArgs }
+                        ExitCode = { param($svc) Get-VAServiceExitCode $svc }
+                        FailedStart = { param($svc) Get-VAServiceFailedStart $svc }
+                        StoppedDependency = { param($svc) Get-VAStoppedDependency $svc }
+                        Reason   = { param($svc, $since) Get-VAServiceStopReason -Service $svc -Since $since }
+                        Start    = { param($svc) Start-VAService $svc }
+                        Status   = { param($svc) @(Get-VAServiceSnapshot $hs.services | Where-Object { $_.Name -eq $svc.Name })[0].Status }
+                        Save     = { Save-VAHealthState $health }
+                    }
+                    $starts = Invoke-VAServiceStarts @startArgs
+                    $startNotes = $starts.Notes
+                    if ($starts.Tried.Count) { $services = @(Get-VAServiceSnapshot $hs.services) }
+                }
+                catch { Write-VALog "Starting services failed: $($_.Exception.Message)" -Level Warning }
+            }
+            $snap = Get-HealthSnapshot 'serviceStarts'
+            Send-HealthEvents @(Update-VAServiceStarts -Services $services -Health $health -Now $now -Notes $startNotes -Quiet:$quiet.Quiet) $snap
             $snap = Get-HealthSnapshot 'servicesAlerted', 'servicesAlertedAt', 'servicesReminders', 'servicesUpSince', 'servicesOutageSince'
             $r = Update-VAServiceHealth -Settings $hs.services -Services $services -Health $health -Now $now -Quiet:$quiet.Quiet -Timing (Get-VAHealthTiming $hs 'services') -StopReason { param($svc, $since) Get-VAServiceStopReason -Service $svc -Since $since }
             if ($r.Down) { Write-VALog "Not running: $(($r.Down | ForEach-Object { "$($_.Name) ($($_.Status))" }) -join ', ')" -Level Warning }

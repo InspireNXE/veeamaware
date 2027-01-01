@@ -21,6 +21,7 @@ function New-VAHealthState {
         servicesReminders = 0
         servicesUpSince   = $null          # every alerted service running again since then
         servicesOutageSince = $null        # when the first alerted service went down
+        serviceStarts     = [ordered]@{}   # service name -> { tries: [ISO], error, since, why, pending } (services.autoStart)
         sessionProgress   = [ordered]@{}   # running session id -> { p: progress signature, at: when it last changed }
         stuckAlerted      = @()            # session ids an "appears stuck" alert was sent for
         stuckSent         = @()            # the same, kept after the session ends so its report can resolve the alert (last 200)
@@ -44,13 +45,20 @@ function ConvertTo-VAHealthState {
     param($Health)
     $h = New-VAHealthState
     if ($Health -is [System.Collections.IDictionary]) { foreach ($k in @($Health.Keys)) { $h[$k] = $Health[$k] } }
-    foreach ($k in 'serviceDownSince', 'sessionProgress') { if ($h[$k] -isnot [System.Collections.IDictionary]) { $h[$k] = [ordered]@{} } }
+    foreach ($k in 'serviceDownSince', 'sessionProgress', 'serviceStarts') { if ($h[$k] -isnot [System.Collections.IDictionary]) { $h[$k] = [ordered]@{} } }
     foreach ($k in 'servicesAlerted', 'stuckAlerted', 'stuckSent') { $h[$k] = @($h[$k] | Where-Object { $_ } | ForEach-Object { "$_" }) }
     # A stored time that cannot be read (another calendar's year) counts as not set: the checks subtract these from now.
     $time = { param($v) $v = ConvertTo-VAIsoString $v; if (ConvertTo-VADate $v) { $v } else { $null } }
     foreach ($k in @($h.serviceDownSince.Keys)) {
         $v = & $time $h.serviceDownSince[$k]
         if ($v) { $h.serviceDownSince[$k] = $v } else { $h.serviceDownSince.Remove($k) }
+    }
+    foreach ($k in @($h.serviceStarts.Keys)) {
+        $e = $h.serviceStarts[$k]
+        if ($e -isnot [System.Collections.IDictionary]) { $h.serviceStarts.Remove($k); continue }
+        $e['tries'] = @($e['tries'] | ForEach-Object { & $time $_ } | Where-Object { $_ })
+        $e['since'] = & $time $e['since']
+        foreach ($d in 'error', 'why', 'pending') { if (-not $e.Contains($d)) { $e[$d] = $null } }
     }
     foreach ($k in @($h.sessionProgress.Keys)) {
         $p = $h.sessionProgress[$k]
@@ -357,6 +365,222 @@ function Update-VAServiceHealth {
     [pscustomobject]@{ Down = $down; Overdue = $overdue; Events = $events.ToArray() }
 }
 
+# ---- Starting stopped services (services.autoStart) --------------------------------------------------------
+
+function Get-VAServiceStartDecision {
+    <#
+    Whether to try starting one stopped service now: { Start, Note }. Note says why not, for the alert. Only
+    automatic-start services, down for afterMinutes, with tries left for this outage and for 24 hours. In
+    "crashed" mode the service's last exit code decides: Windows keeps 0 after an ordinary stop, whenever that
+    was, so a service somebody stopped stays stopped even if it crashed and was restarted just before.
+    1077 means it never ran since boot; then only a failed start in the Windows log ($FailedStart) counts.
+    $StoppedDependency names a stopped automatic service this one needs: Windows would start that one too.
+    #>
+    param($Auto, $Service, $Since, [string[]]$Tries = @(), [datetimeoffset]$Now, [scriptblock]$ExitCode, [scriptblock]$FailedStart, [scriptblock]$StoppedDependency)
+    $say = { param($start, $note) [pscustomobject]@{ Start = $start; Note = $note } }
+    if ("$($Service.Status)" -ne 'Stopped') { return (& $say $false $null) }
+    if ("$($Service.StartType)" -notlike 'Automatic*') { return (& $say $false "not tried: its start type is $($Service.StartType)") }
+    $down = ConvertTo-VADate $Since
+    # Half a minute of slack: watcher runs start a little early or late.
+    if (-not $down -or ($Now - $down).TotalMinutes + 0.5 -lt [double](Get-VAProp $Auto 'afterMinutes' 5)) { return (& $say $false 'not tried yet') }
+    $times = @($Tries | ForEach-Object { ConvertTo-VADate $_ } | Where-Object { $_ -and ($Now - $_).TotalHours -lt 24 })
+    if (@($times | Where-Object { $_ -ge $down }).Count -ge [int](Get-VAProp $Auto 'maxAttempts' 2)) { return (& $say $false $null) }
+    if ($times.Count -ge [int](Get-VAProp $Auto 'maxPerDay' 3)) { return (& $say $false "not tried: already started $($times.Count) times in 24 hours") }
+    if ("$(Get-VAProp $Auto 'mode' 'off')" -ne 'any') {
+        $code = if ($ExitCode) { try { & $ExitCode $Service } catch { $null } }
+        if ($null -eq $code) { return (& $say $false 'not tried: Windows gave no exit code for it') }
+        if ([long]$code -eq 0) { return (& $say $false 'not tried: it was stopped without an error, perhaps on purpose') }
+        if ([long]$code -eq 1077 -and -not $(if ($FailedStart) { try { & $FailedStart $Service } catch { $null } })) { return (& $say $false 'not tried: Windows has not started it since the last boot') }
+    }
+    try { $needs = if ($StoppedDependency) { & $StoppedDependency $Service } }
+    catch { return (& $say $false 'not tried: could not check the services it needs') }
+    if ($needs) { return (& $say $false "not tried: it needs $needs, which is stopped") }
+    & $say $true $null
+}
+
+function Invoke-VAServiceStarts {
+    <#
+    Tries to start the stopped services that are due, and returns { Tried (names), Notes (name -> why not) }.
+    Uses the down times earlier passes recorded, so a service is never touched on the pass that first sees it
+    down. The database goes first and the Veeam Backup Service next; while a watched database is not running,
+    the others wait, since they would only use up their tries. Each try is recorded and saved ($Save) before
+    Windows is asked, so the limits hold even if the run is cut short, and no new start begins after
+    $BudgetSeconds: a start can block for a minute. $Hold (a reason) pauses everything.
+    #>
+    param($Settings, [object[]]$Services, $Health, [datetimeoffset]$Now, [string]$Hold, [scriptblock]$ExitCode, [scriptblock]$FailedStart, [scriptblock]$StoppedDependency,
+        [scriptblock]$Reason, [scriptblock]$Start, [scriptblock]$Status, [scriptblock]$Save, [double]$BudgetSeconds = 120)
+    $auto = Get-VAProp $Settings 'autoStart'
+    $notes = @{}; $tried = [System.Collections.Generic.List[string]]::new()
+    $result = [pscustomobject]@{ Tried = $tried; Notes = $notes }
+    if ("$(Get-VAProp $auto 'mode' 'off')" -notin 'crashed', 'any') { return $result }
+    $isDb = { param($s) $s.Name -match '^(postgresql|MSSQL)' }
+    $waitFor = $null
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $order = { if (& $isDb $_) { 0 } elseif ($_.Name -eq 'VeeamBackupSvc') { 1 } else { 2 } }
+    foreach ($s in @($Services | Where-Object { $_ -and "$($_.Status)" -ne 'Running' } | Sort-Object $order, Name)) {
+        if ($Hold) { $notes[$s.Name] = "paused: $Hold"; continue }
+        if ($waitFor -and -not (& $isDb $s)) { $notes[$s.Name] = "not tried: waiting for $waitFor"; continue }
+        $since = if ($Health.serviceDownSince.Contains($s.Name)) { $Health.serviceDownSince[$s.Name] }
+        $old = if ($Health.serviceStarts.Contains($s.Name)) { $Health.serviceStarts[$s.Name] }
+        $tries = @(if ($old) { $old['tries'] })
+        $d = Get-VAServiceStartDecision -Auto $auto -Service $s -Since $since -Tries $tries -Now $Now -ExitCode $ExitCode -FailedStart $FailedStart -StoppedDependency $StoppedDependency
+        if ($d.Start -and $clock.Elapsed.TotalSeconds -ge $BudgetSeconds) { $d = [pscustomobject]@{ Start = $false; Note = 'not tried yet: other services took long to start' } }
+        if ($d.Note) { $notes[$s.Name] = $d.Note }
+        $state = "$($s.Status)"
+        if ($d.Start) {
+            $why = if ($Reason) { try { & $Reason $s $since } catch { $null } }
+            $entry = [ordered]@{ tries = @(@($tries) + (Get-VAIso $Now) | Where-Object { $_ }); error = $null; since = $since
+                why = $(if ($why) { Limit-VAText "$(Get-VAProp $why 'Text' $why)" 400 }); pending = $true }
+            $Health.serviceStarts[$s.Name] = $entry
+            # Not saved = not started: the limits could not be kept.
+            try { if ($Save) { & $Save } }
+            catch {
+                if ($old) { $Health.serviceStarts[$s.Name] = $old } else { $Health.serviceStarts.Remove($s.Name) }
+                $notes[$s.Name] = 'not tried: the state file could not be saved'
+                Write-VALog "Service $($s.Name) not started, the state file could not be saved: $($_.Exception.Message)" -Level Warning
+                if (& $isDb $s) { $waitFor = "$($s.DisplayName)" }
+                continue
+            }
+            try { & $Start $s }
+            catch { $entry.error = Limit-VAText ("$($_.Exception.GetBaseException().Message)" -replace '\s+', ' ') 300; $entry.pending = $false }
+            Write-VALog "Service $($s.Name) was stopped; start $(if ($entry.error) { "failed: $($entry.error)" } else { 'requested' })" -Level Warning
+            $tried.Add($s.Name)
+            $state = if ($Status) { "$(& $Status $s)" } elseif ($entry.error) { 'Stopped' } else { 'Running' }
+        }
+        if ((& $isDb $s) -and $state -ne 'Running') { $waitFor = "$($s.DisplayName)" }
+    }
+    $result
+}
+
+function Update-VAServiceStarts {
+    <#
+    After the tries: one "started again" event for the services that now run, and a StartNote on those still
+    down for the normal alert ("tried twice: ...", "not tried: ..."). A start only counts as VeeamAware's while
+    the service has not been seen stopped since, so somebody else's repair is never claimed. While quiet, a
+    success waits for the quiet period to end. Entries are replaced, not edited, so a snapshot can be put back.
+    #>
+    param([object[]]$Services, $Health, [datetimeoffset]$Now, [hashtable]$Notes = @{}, [switch]$Quiet)
+    $starts = [ordered]@{}
+    $started = [System.Collections.Generic.List[object]]::new()
+    foreach ($name in @($Health.serviceStarts.Keys)) {
+        $e = $Health.serviceStarts[$name]
+        $tries = @($e['tries'] | Where-Object { $_ -and ($Now - (ConvertTo-VADate $_)).TotalHours -lt 24 })
+        $s = @($Services | Where-Object { $_ -and $_.Name -eq $name }) | Select-Object -First 1
+        $pending = [bool]$e['pending']; $err = $e['error']
+        $state = if ($s) { "$($s.Status)" } else { 'gone' }
+        if ($pending -and $state -eq 'Running') {
+            if (-not $Quiet) { $started.Add([pscustomobject]@{ Service = $s; Since = $e['since']; Why = $e['why']; Tries = $tries.Count }); $pending = $false }
+        }
+        elseif ($pending -and $state -ne 'StartPending') { $pending = $false; $err = 'it stopped again right after starting' }
+        if ($tries.Count) { $starts[$name] = [ordered]@{ tries = $tries; error = $err; since = $e['since']; why = $e['why']; pending = $pending } }
+    }
+    $Health.serviceStarts = $starts
+    foreach ($s in @($Services | Where-Object { $_ -and "$($_.Status)" -ne 'Running' })) {
+        $e = if ($starts.Contains($s.Name)) { $starts[$s.Name] }
+        $since = if ($Health.serviceDownSince.Contains($s.Name)) { ConvertTo-VADate $Health.serviceDownSince[$s.Name] }
+        $n = @(if ($e -and $since) { $e['tries'] | Where-Object { (ConvertTo-VADate $_) -ge $since } }).Count
+        $note = @(
+            if ($n) { "tried $(switch ($n) { 1 { 'once' } 2 { 'twice' } default { "$n times" } })$(if ($e['error']) { ": $($e['error'])" } else { ', still starting' })" }
+            if ($Notes[$s.Name] -and -not ($n -and $Notes[$s.Name] -eq 'not tried yet')) { $Notes[$s.Name] }
+        ) -join '; '
+        if ($note) { $s | Add-Member -NotePropertyName StartNote -NotePropertyValue $note -Force }
+    }
+    if ($started.Count) { New-VAServiceStartedEvent -Started $started.ToArray() -Now $Now }
+}
+
+function New-VAServiceStartedEvent {
+    <# One card for everything VeeamAware got running in this pass: { Service, Since, Why, Tries } each. #>
+    param([Parameter(Mandatory)][object[]]$Started, [datetimeoffset]$Now = [datetimeoffset]::UtcNow)
+    $one = $Started.Count -eq 1
+    $f = $Started[0]
+    $names = @($Started | ForEach-Object { "$($_.Service.DisplayName)" })
+    $from = @($Started | ForEach-Object { ConvertTo-VADate $_.Since } | Where-Object { $_ } | Sort-Object | Select-Object -First 1)
+    $from = if ($from) { $from[0] } else { $null }
+    $noReason = 'Windows logged no reason for the stop.'
+    $sections = @()
+    if (-not $one) {
+        $sections = @([ordered]@{ type = 'objects'; title = "Started again · $($Started.Count)"; more = 0; repository = $null; rows = @($Started | ForEach-Object {
+                        $d = ConvertTo-VADate $_.Since
+                        [ordered]@{ status = 'Warning'; name = "$($_.Service.DisplayName)"; size = ''; duration = $(if ($d) { Format-VADuration ($Now - $d) } else { '' }); message = $_.Why }
+                    }) })
+    }
+    # Amber, not green: it runs again, but it did stop.
+    $report = New-VAReport -Header $(if ($one) { 'Veeam service' } else { 'Veeam services' }) -Title $(if ($one) { $names[0] } else { "$($Started.Count) Veeam services" }) `
+        -Status warning -Icon (Get-VAStatusInfo 'Warning').Emoji -Label 'STOPPED, STARTED AGAIN' `
+        -Summary @((New-VARangePart $from $Now); $(if ($from) { "down $(Format-VADuration ($Now - $from))" })) `
+        -Quotes @(if ($one) { [ordered]@{ text = $(if ($f.Why) { $f.Why } else { $noReason }) } }) `
+        -Facts @(if ($one) { New-VAFact 'Service' "$($f.Service.Name)"; New-VAFact 'Starts in 24 h' "$($f.Tries)" }) -Sections $sections `
+        -Note "VeeamAware started $(if ($one) { 'it' } else { 'them' }) (watch.health.services.autoStart). If this keeps happening, look into the cause." -Timestamp $Now
+    # Resolved, so targets that only take problems hear about it too; its own fingerprint, so it closes no other incident.
+    New-VAEvent -Kind health -Severity success -Status 'ServiceStarted' -Title (Limit-VAText "$($names -join ', ') had stopped, started again on $env:COMPUTERNAME" 250) `
+        -Text "Had stopped and $(if ($one) { 'was' } else { 'were' }) started again: $($names -join ', ').$(if ($one -and $f.Why) { " $($f.Why)" })" `
+        -Fingerprint (Get-VAFingerprint 'health' 'service-start') -Resolved -Report $report `
+        -Details ([ordered]@{ check = 'serviceStart'; services = @($Started | ForEach-Object {
+                    [ordered]@{ name = "$($_.Service.Name)"; displayName = "$($_.Service.DisplayName)"; downSince = $_.Since; reason = $_.Why; startsIn24h = $_.Tries } }) })
+}
+
+function Get-VAServiceStartHold {
+    <#
+    Why no service may be started now, or '' when it may: a quiet period (upgrade, maintenance), an installer or a
+    tool that stops Veeam's services itself (holdWhileRunning), or Windows having just booted (delayed-start
+    services are still on their way).
+    #>
+    param($Auto, $Quiet, $Signals, [string[]]$Processes = @(), [timespan]$Uptime)
+    if ($Quiet -and $Quiet.Quiet) { return "$($Quiet.Reason)" }
+    $installers = @(Get-VAProp $Signals 'Installers' @() | Where-Object { $_ })
+    if ($installers) { return "installer running: $($installers -join ', ')" }
+    if ((Get-VAProp $Signals 'MsiInProgress' $false) -or (Get-VAProp $Signals 'MsiService' $false)) { return 'Windows Installer is busy' }
+    $tool = @($Processes | Where-Object { $p = $_; @(Get-VAProp $Auto 'holdWhileRunning' @() | Where-Object { Test-VANameMatch $p $_ }).Count }) | Select-Object -First 1
+    if ($tool) { return "$tool is running" }
+    if ($Uptime.TotalMinutes -lt 10) { return 'Windows started less than 10 minutes ago' }
+    ''
+}
+
+function Start-VAService {
+    <# Asks Windows to start a service and waits briefly. Throws when Windows refuses; a slow start is not an error. #>
+    param([Parameter(Mandatory)]$Service, [int]$WaitSeconds = 30)
+    $sc = [System.ServiceProcess.ServiceController]::new("$($Service.Name)")
+    try {
+        $sc.Start()
+        try { $sc.WaitForStatus('Running', [timespan]::FromSeconds($WaitSeconds)) } catch [System.ServiceProcess.TimeoutException] { }
+    }
+    finally { $sc.Dispose() }
+}
+
+function Get-VAUptime { [timespan]::FromMilliseconds([Environment]::TickCount64) }
+
+function Get-VAServiceExitCode {
+    <# The exit code Windows keeps from the service's last run: 0 = stopped normally, 1077 = not started since boot, else a failure. #>
+    param([Parameter(Mandatory)]$Service)
+    $s = Get-CimInstance Win32_Service -Filter "Name='$("$($Service.Name)" -replace "(['\\])", '\$1')'" -ErrorAction Stop
+    if ($s) { $s.ExitCode }
+}
+
+function Get-VAServiceFailedStart {
+    <# $true when Windows logged that this service (or one it needs) failed to start since boot. #>
+    param([Parameter(Mandatory)]$Service, [object[]]$Events)
+    if (-not $PSBoundParameters.ContainsKey('Events')) {
+        $Events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = 7000, 7001
+                StartTime = [datetime]::Now - (Get-VAUptime) } -MaxEvents 500 -ErrorAction SilentlyContinue)
+    }
+    # The first value is the service that failed; in 7001 the second is the one it was waiting for.
+    [bool]@($Events | Where-Object { $_ -and "$(@($_.Properties)[0].Value)" -in "$($Service.Name)", "$($Service.DisplayName)" }).Count
+}
+
+function Get-VAStoppedDependency {
+    <# The first automatic-start service this one needs (directly or not) that is stopped, or $null. #>
+    param([Parameter(Mandatory)]$Service, [scriptblock]$Lookup = { param($n) Get-Service -Name $n -ErrorAction Stop })
+    $seen = @{}; $todo = [System.Collections.Generic.Queue[string]]::new(); $todo.Enqueue("$($Service.Name)")
+    while ($todo.Count) {
+        foreach ($d in @((& $Lookup $todo.Dequeue()).ServicesDependedOn | Where-Object { $_ })) {
+            if ($seen.ContainsKey($d.Name)) { continue }
+            $seen[$d.Name] = $true
+            if ("$($d.Status)" -eq 'Stopped' -and "$($d.StartType)" -like 'Automatic*') { return "$($d.DisplayName)" }
+            $todo.Enqueue($d.Name)
+        }
+    }
+}
+
 function Get-VASessionProgressSignature {
     <# What "progress" means for the stall check: percent plus processed/transferred bytes. #>
     param($Session)
@@ -575,6 +799,7 @@ function New-VAServiceAlertEvent {
             New-VAFact 'Service' "$($s.Name)"
             New-VAFact 'State' "$($s.Status)"
             New-VAFact 'Start type' "$(Get-VAProp $s 'StartType' '')"
+            New-VAFact 'Automatic start' "$(Get-VAProp $s 'StartNote' '')"
         )
         $sections = @()
         $title = "$($s.DisplayName)"
@@ -584,7 +809,7 @@ function New-VAServiceAlertEvent {
         $rows = @($Down | ForEach-Object {
                 $t = & $sinceOf $_
                 [ordered]@{ status = 'Failed'; name = "$($_.DisplayName)"; size = "$($_.Status)"
-                    duration = if ($t) { Format-VADuration ($Now - $t) } else { '' }; message = & $reasonOf $_ }
+                    duration = if ($t) { Format-VADuration ($Now - $t) } else { '' }; message = (@((& $reasonOf $_); $(if (Get-VAProp $_ 'StartNote') { "Automatic start: $($_.StartNote)" })) | Where-Object { $_ }) -join ' · ' }
             })
         $sections = @([ordered]@{ type = 'objects'; title = "Not running · $($Down.Count)"; rows = $rows; more = 0; repository = $null })
         $title = "$($Down.Count) Veeam services"
@@ -601,7 +826,7 @@ function New-VAServiceAlertEvent {
                         "- **$($_.DisplayName)** ($($_.Name)): $($_.Status)$(if ($t) { " since $($t.ToString('u'))" })$(if ($w) { " — $w" })" }) -join "`n")) `
         -Fingerprint (Get-VAFingerprint 'health' 'services') -Report $report -Mention Failure `
         -Details ([ordered]@{ check = 'services'; reminder = $Reminder; new = $newNames
-            services = @($Down | ForEach-Object { [ordered]@{ name = $_.Name; displayName = $_.DisplayName; status = $_.Status; downSince = $Since[$_.Name]; reason = & $reasonOf $_ } }) })
+            services = @($Down | ForEach-Object { [ordered]@{ name = $_.Name; displayName = $_.DisplayName; status = $_.Status; downSince = $Since[$_.Name]; reason = & $reasonOf $_; autoStart = Get-VAProp $_ 'StartNote' } }) })
 }
 
 function Get-VAServiceStopReason {

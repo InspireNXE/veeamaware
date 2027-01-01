@@ -34,7 +34,7 @@ param(
     [switch]$UseRest,
     [pscredential]$RestCredential,
     [ValidateSet('', 'stable', 'preview')][string]$Channel = '',
-    [switch]$Update,          # non-interactive re-run after an update: no prompts, no test message
+    [switch]$Update,          # re-run after an update: asks only about new features, no test message
     [switch]$SkipTest,
     [switch]$SkipTasks,
     [switch]$RegisterJobs
@@ -232,6 +232,35 @@ function Edit-Targets {
     }
 }
 
+function Wait-FirstKey([int]$Seconds) {
+    # $false when nobody starts typing in time. The key stays in the buffer for the prompt that follows.
+    # Keys pressed earlier, while the update was running, must not answer it unseen.
+    while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) }
+    $until = [datetime]::UtcNow.AddSeconds($Seconds)
+    while (-not [Console]::KeyAvailable) { if ([datetime]::UtcNow -ge $until) { return $false }; Start-Sleep -Milliseconds 200 }
+    $true
+}
+function Read-Feature($Feature, [int]$WaitSeconds = 0) {
+    # One question from src\Setup.ps1, "VASetupFeatures". The answer is always written, so it is asked once.
+    # With -WaitSeconds it gives up when nobody answers, and returns $false.
+    Write-VAHint $Feature.Hint
+    $keys = @($Feature.Options.Keys)
+    $current = "$(Get-VASetupValue $json $Feature.Path)"
+    $width = ($keys | ForEach-Object { $Feature.Options[$_].Length } | Measure-Object -Maximum).Maximum
+    for ($i = 0; $i -lt $keys.Count; $i++) { Write-VAOption ($i + 1) $Feature.Options[$keys[$i]] -Width $width -Current:($keys[$i] -eq $current) }
+    if ($WaitSeconds) {
+        Write-VAHint "Waiting $([Math]::Round($WaitSeconds / 60)) minutes for an answer, then the update finishes without one."
+        if (-not (Wait-FirstKey $WaitSeconds)) { return $false }
+    }
+    $pick = Read-Choice $Feature.Prompt @(1..$keys.Count | ForEach-Object { "$_" }) "$([Math]::Max(0, $keys.IndexOf($current)) + 1)" 'number'
+    Set-VASetupValue $json $Feature.Path $keys[[int]$pick - 1]
+    if ($WaitSeconds) { $true }
+}
+function Edit-NewFeatures([object[]]$Features) {
+    Write-VAHeading "New in VeeamAware"
+    foreach ($f in $Features) { Write-Host ''; Write-Host "  $($f.Title)" -ForegroundColor White; Read-Feature $f }
+}
+
 function Edit-Health {
     Write-VAHeading 'Health alerts'
     Write-VAHint 'Veeam services stopped, jobs that appear stuck, the watcher failing. They pause while Veeam upgrades and during maintenance mode (Set-VeeamAwareMaintenance.ps1).'
@@ -252,6 +281,9 @@ function Edit-Health {
         $o = Get-VAProp $json "watch.health.$check"
         if ($o) { foreach ($k in 'graceMinutes', 'firstAlertAfterMinutes', 'repeatEveryMinutes', 'backUpForMinutes') { if ($o.PSObject.Properties[$k]) { $o.PSObject.Properties.Remove($k) } } }
     }
+    Write-Host ''
+    Read-Feature (Get-VASetupFeature 'watch.health.services.autoStart.mode')
+    Write-Host ''
     $stuck = Read-YesNo 'Alert on jobs that appear stuck' ([bool](Get-VAProp $h 'sessions.enabled' $true)) '3x usual run time, or no progress for 4 h'
     Set-VASetupValue $json 'watch.health.sessions.enabled' $stuck
     $after = Read-Number 'Alert when the watcher fails' ([int](Get-VAProp $h 'watcher.failureAlertAfter' 3)) 0 100 'runs in a row; 0 = never'
@@ -390,6 +422,8 @@ if ($interactive) {
         Write-VAHint 'Watcher interval, data source and updates use their defaults. Run .\Install-VeeamAware.ps1 again to change any setting.'
     }
     else {
+        $features = @(Get-VANewFeatures $json)
+        if ($features) { Edit-NewFeatures $features }
         $edit = [ordered]@{ targets = { Edit-Targets }; health = { Edit-Health }; storage = { Edit-Storage }; digest = { Edit-Digest }; agents = { Edit-Agents }
             watch = { Edit-Watch }; source = { Edit-Source }; updates = { Edit-Updates }; hooks = { Edit-Hooks } }
         while ($true) {
@@ -531,7 +565,32 @@ elseif (-not $Update -and -not $interactive) {
     Write-Host '    .\Register-VeeamAwareJob.ps1 -Apply   ' -NoNewline -ForegroundColor Cyan; Write-Host '# attach' -ForegroundColor DarkGray
 }
 
-# 7. Done ---------------------------------------------------------------------------------------------------
+# 7. New features ---------------------------------------------------------------------------------------------
+# After an update, ask once about settings that are new since this config was written. Last, with everything else
+# done and the watcher running again. An update must never hang or fail here: with nobody to ask (-NoPrompt, no
+# console, output going to a file) or no answer in time it only says so, and the next interactive run asks.
+if ($Update) {
+    $features = @(Get-VANewFeatures $json); $open = @($features)
+    if ($features -and -not $NoPrompt -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
+        try {
+            Write-VAHeading 'New in VeeamAware'
+            foreach ($f in $features) {
+                Write-Host ''; Write-Host "  $($f.Title)" -ForegroundColor White
+                if (-not (Read-Feature $f -WaitSeconds 120)) { break }
+                # Only the answer goes into the file as it is now: it may have been edited while the question waited.
+                $fresh = Get-Content -Raw $configPath | ConvertFrom-Json
+                Set-VASetupValue $fresh $f.Path (Get-VAProp $json $f.Path)
+                $fresh | ConvertTo-Json -Depth 20 | Set-Content $configPath -Encoding utf8NoBOM
+                Write-VADone 'Saved.'
+                $open = @($open | Where-Object { $_.Path -ne $f.Path })
+            }
+        }
+        catch { Write-VAWarn "Could not ask about new settings: $($_.Exception.Message)" }
+    }
+    if ($open) { Write-VAHint "New settings to look at: $(($open | ForEach-Object { $_.Title }) -join ', '). Run $root\Install-VeeamAware.ps1 to choose; until then they stay at their defaults." }
+}
+
+# 8. Done ---------------------------------------------------------------------------------------------------
 if ($interactive) {
     Write-VAHeading 'Done'
     Write-VADone 'VeeamAware is set up. The watcher runs every few minutes and sends the digests on schedule.'

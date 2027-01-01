@@ -30,7 +30,7 @@ This covers services, the watcher and repositories. Settings under `watch.flappi
 
 | Check | Alerts when | Settings (`watch.health.…`) |
 |---|---|---|
-| **Services** | A watched service has been stopped for `firstAlertAfterMinutes` | `include`, `exclude`, `required`, `notifyRecovery` |
+| **Services** | A watched service has been stopped for `firstAlertAfterMinutes` | `include`, `exclude`, `required`, `notifyRecovery`, `autoStart` |
 | **Stuck sessions** | A session runs far longer than usual, or its progress stops moving | `sessions.*` |
 | **Watcher** | The watcher fails 3 runs in a row, for example when VBR is unreachable | `watcher.failureAlertAfter`, `notifyRecovery` |
 | **VBR updated** | VBR's version changed since the last pass (information only) | `upgrade.notifyVersionChange` |
@@ -40,6 +40,26 @@ This covers services, the watcher and repositories. Settings under `watch.flappi
 - Watched: automatic-start services matching `include` (`Veeam*`, `postgresql*`, `MSSQL$VEEAMSQL*`, by name or display name), plus `required` (`VeeamBackupSvc`), which is reported as *Missing* if it disappears.
 - One alert lists every stopped service, with the reason Windows logged. Reminders follow while any stays down.
 - "Running again" goes out once they have all run for `backUpForMinutes`. A service that drops again inside that window counts as the same outage.
+
+### Starting stopped services
+
+Off by default. VeeamAware can start a stopped service again and send a **Stopped, started again** card with the reason Windows logged. Choose it under *Health alerts* in the installer, or set `watch.health.services.autoStart`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `mode` | `off` | `off` only alerts. `crashed` starts a service that ended with an error or failed to start. `any` starts it whatever the reason. |
+| `afterMinutes` | `5` | How long it must be down before the first try. With the watcher running every 5 minutes, expect 5 to 10. |
+| `maxAttempts` | `2` | Tries per outage |
+| `maxPerDay` | `3` | Tries per service in 24 hours, so a service that keeps crashing isn't restarted forever |
+| `holdWhileRunning` | Veeam's database and configuration restore tools | No starts while a process with a matching name runs |
+
+- **`crashed` goes by the exit code Windows keeps for each service.** After an ordinary stop that is 0, so a service you stop stays stopped. A service that reports an error while stopping counts as crashed, and so does one ended in Task Manager. Some services may report 0 even when they fail, PostgreSQL probably among them; only `any` starts those.
+- **With `any`, turn on [maintenance mode](#maintenance-mode) before you stop a service yourself**, or it comes back. Do the same, in either mode, before a configuration restore or work on the database.
+- Only watched services with automatic start. Manual, disabled and missing ones are left alone.
+- Paused while Veeam or Windows Installer is installing something, in maintenance mode, and for the first 10 minutes after Windows starts.
+- The database goes first, then the Veeam Backup Service, then the rest. While a watched database is down, the others wait. A service that needs another stopped service isn't started, because Windows would start that one too.
+- The normal "stopped" alert says what was tried, or why nothing was. Each successful start begins a new outage, so a high `maxPerDay` can postpone that alert for a service that keeps crashing.
+- A [target](targets.md) with `includeResolved: false` doesn't get the "started again" card.
 
 ### Stuck sessions
 

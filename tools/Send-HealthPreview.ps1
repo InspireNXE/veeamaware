@@ -12,8 +12,8 @@ pwsh -File .\tools\Send-HealthPreview.ps1 -WhatIf                  # build only,
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('down', 'downMany', 'reminder', 'recovered', 'stuck', 'watcher', 'watcherRecovered', 'updated')]
-    [string[]]$Card = @('down', 'downMany', 'reminder', 'recovered', 'stuck', 'watcher', 'watcherRecovered', 'updated'),
+    [ValidateSet('down', 'downMany', 'reminder', 'recovered', 'started', 'stuck', 'watcher', 'watcherRecovered', 'updated')]
+    [string[]]$Card = @('down', 'downMany', 'reminder', 'recovered', 'started', 'stuck', 'watcher', 'watcherRecovered', 'updated'),
     [string[]]$Target, [string]$ConfigPath, [switch]$WhatIf
 )
 
@@ -36,6 +36,7 @@ $build = @{
     downMany         = { New-VAServiceAlertEvent -Down @($p9, $mount) -New @($mount) -Since @{ VeeamPl9Svc = & $iso 40; VeeamMountSvc = & $iso 16 } -Reasons @{ VeeamPl9Svc = $reason } -Services @($p9, $mount) -Now $now }
     reminder         = { New-VAServiceAlertEvent -Down @($p9) -Since @{ VeeamPl9Svc = & $iso 135 } -Reminder 2 -Services @($p9) -Now $now }
     recovered        = { New-VAServiceAlertEvent -Recovered @('VeeamPl9Svc') -Services @($p9) -OutageSince (& $iso 95) -Now $now }
+    started          = { New-VAServiceStartedEvent -Started @([pscustomobject]@{ Service = $p9; Since = & $iso 7; Why = $reason.Text; Tries = 1 }) -Now $now }
     stuck            = {
         $s = [pscustomobject]@{ id = [guid]::NewGuid().ToString(); jobId = [guid]::NewGuid().ToString(); name = 'Sample Backup Job (preview)'
             sessionType = 'BackupJob'; state = 'Working'; creationTime = & $iso 410

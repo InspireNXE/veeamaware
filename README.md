@@ -202,7 +202,7 @@ C:\VeeamAware\Update-VeeamAware.ps1 -Channel preview   # switch to preview relea
 C:\VeeamAware\Update-VeeamAware.ps1 -Tag v0.1.3        # install a specific release, e.g. to go back
 ```
 
-Updates keep your settings, secrets, state, logs and plugins.
+Updates keep your settings, secrets, state, logs and plugins. When a release adds something worth a decision, the update asks about it once at the end, and carries on if nobody answers within two minutes. From 0.1.11, `-NoPrompt` skips the questions.
 
 ### Pause alerts for planned work
 

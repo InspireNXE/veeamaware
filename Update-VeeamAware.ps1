@@ -8,7 +8,8 @@ Checks GitHub for a newer VeeamAware release and installs it.
 The channel comes from config "update.channel" (stable or preview), or -Channel, which is also saved to the
 config. stable follows full releases; preview also gets pre-releases (and stable releases when they are
 newer). config\config.json, secrets\, state\, logs\ and plugins\ are kept; the scheduled task is paused
-while files are replaced.
+while files are replaced. At the end it asks once about features that are new since your config was written;
+without a console to ask on, without an answer in two minutes, or with -NoPrompt, they stay at their defaults.
 
 .EXAMPLE
 .\Update-VeeamAware.ps1 -Check            # only report what is available
@@ -21,6 +22,7 @@ param(
     [ValidateSet('', 'stable', 'preview')][string]$Channel = '',
     [string]$Tag,
     [switch]$Check,
+    [switch]$NoPrompt,   # don't ask about new features (they stay at their defaults)
     [switch]$Force    # reinstall even when already up to date
 )
 
@@ -63,6 +65,7 @@ $boot = Join-Path ([IO.Path]::GetTempPath()) "veeamaware-install-$([guid]::NewGu
 Copy-Item (Join-Path $PSScriptRoot 'install.ps1') $boot
 try {
     $bootArgs = @{ Path = $PSScriptRoot; Channel = $settings.Channel; Tag = $Tag; Repository = $settings.Repository; Update = $true }
+    if ($NoPrompt) { $bootArgs.InstallerArguments = @('-NoPrompt') }
     & $boot @bootArgs
 }
 finally { Remove-Item $boot -Force -ErrorAction SilentlyContinue }

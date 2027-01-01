@@ -281,6 +281,31 @@ function Set-VASetupAgentMode {
     Set-VASetupValue $Json 'routing.rules' @($rules)
 }
 
+# Settings added after the first release that are worth asking about once. The installer asks those config.json
+# has no value for yet, during an update too, and writes the answer even when it is the default, so each is asked
+# only once. To announce a new feature, add an entry: Path (the key that marks it answered), Title, Hint, Prompt,
+# Options (answer -> what it means) and optionally When (skip it while it returns $false).
+$script:VASetupFeatures = @(
+    [ordered]@{
+        Path = 'watch.health.services.autoStart.mode'; Title = 'Start stopped services'
+        Hint = 'When a Veeam service or its database stops, VeeamAware can start it again and tell you. It pauses during Veeam upgrades, other installs and maintenance mode, and tries only a few times a day. With option 3, turn on maintenance mode (Set-VeeamAwareMaintenance.ps1) before you stop a service yourself or restore the Veeam configuration. Change this any time: Install-VeeamAware.ps1, Health alerts.'
+        Prompt = 'What to do when a service stops'
+        Options = [ordered]@{ off = 'Only alert me'; crashed = 'Start it if it crashed or failed to start; if it just stopped, only alert'; any = 'Always start it, even if somebody stopped it on purpose' }
+        When = { param($Json) [bool](Get-VASetupValue $Json 'watch.health.enabled' $true) -and [bool](Get-VASetupValue $Json 'watch.health.services.enabled' $true) }
+    }
+)
+function Get-VASetupFeature { param([Parameter(Mandatory)][string]$Path) $script:VASetupFeatures | Where-Object { $_.Path -eq $Path } | Select-Object -First 1 }
+
+function Get-VANewFeatures {
+    <# The feature questions this config.json has no answer for (the key is not in the file) and that apply to it. #>
+    param([Parameter(Mandatory)]$Json)
+    foreach ($f in $script:VASetupFeatures) {
+        if ($null -ne (Get-VAProp $Json $f.Path)) { continue }
+        if ($f.Contains('When') -and -not (& $f.When $Json)) { continue }
+        $f
+    }
+}
+
 function Format-VAMinutes {
     param([int]$Minutes)
     if ($Minutes -le 0) { return 'never' }
@@ -296,7 +321,7 @@ function Get-VASetupSummary {
     $h = Get-VASetupValue $Json 'watch.health'
     $health = if (-not (Get-VAProp $h 'enabled' $true)) { 'off' } else {
         $tm = Get-VAHealthTiming $h 'services'
-        "on, alert after $(Format-VAMinutes $tm.FirstAlertAfter), repeat $(if ($tm.RepeatEvery -gt 0) { "every $(Format-VAMinutes $tm.RepeatEvery)" } else { 'never' })$(if (-not (Get-VAProp $h 'sessions.enabled' $true)) { ', stuck jobs off' })"
+        "on, alert after $(Format-VAMinutes $tm.FirstAlertAfter), repeat $(if ($tm.RepeatEvery -gt 0) { "every $(Format-VAMinutes $tm.RepeatEvery)" } else { 'never' })$(if (-not (Get-VAProp $h 'sessions.enabled' $true)) { ', stuck jobs off' })$(if (($auto = "$(Get-VAProp $h 'services.autoStart.mode' 'off')") -ne 'off') { ", starts $(if ($auto -eq 'crashed') { 'crashed' } else { 'stopped' }) services" })"
     }
     $d = @(Get-VASetupValue $Json 'digests' @()) | Select-Object -First 1
     $digest = if (-not $d) { 'none' } elseif (-not (Get-VAProp $d 'enabled' $true)) { "'$($d.name)' off" } else {
