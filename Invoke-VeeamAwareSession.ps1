@@ -94,7 +94,7 @@ try {
         try { $wasStuck = Test-VAStuckAlerted -State (Read-VAState) -SessionId $SessionId }
         catch { Write-VALog "Could not check for a stuck alert: $($_.Exception.Message)" -Level Warning }
         $evt = New-VASessionEvent -Config $config -Summary $summary -Deferred:($deferred -and -not $Force) -WasStuck:$wasStuck
-        $sent = Send-VAEvent -Config $config -Event $evt -OnlyTargets $Target -WhatIf:$WhatIf
+        $sent = Send-VAEvent -Config $config -Event $evt -OnlyTargets $Target -WhatIf:$WhatIf -Track
         Write-VALog "Session $SessionId delivered to $sent target(s)$(if ($deferred -and -not $Force) { ' (routed to the digest)' })"
     }
     catch {
@@ -124,7 +124,7 @@ try {
             }
             if ($claim) {
                 Write-VALog "Watcher has not run since $($claim.Last); sending a health alert" -Level Warning
-                try { Send-VAEvent -Config $config -Event $claim.Event | Out-Null }
+                try { Send-VAEvent -Config $config -Event $claim.Event -Track | Out-Null }
                 catch { $p = $claim.Prev; Update-VAState { param($s) $s.health.staleAlertedAt = $p } | Out-Null; throw }
             }
         }

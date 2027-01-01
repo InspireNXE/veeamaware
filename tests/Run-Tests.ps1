@@ -818,6 +818,18 @@ It 'a critical-only target gets a success that follows a failed or warning run, 
     $crit.includeResolved = $false
     Assert (-not (Test-VATargetWants $critCfg $crit (New-VASessionEvent -Config $critCfg -Summary (New-HistSummary 'Success' 'Failed')))) 'includeResolved=false ignored'
 }
+It 'a hook may output any kind of object after delivering' {
+    & (Get-Module VeeamAware) {
+        Register-VATargetType -Type 'chatty' -Send {
+            param($Target, $Event, $Context)
+            $d = [System.Collections.Generic.Dictionary[string, string]]::new(); $d['ok'] = '1'; $i = [System.Collections.Generic.Dictionary[int, string]]::new()
+            $null, 'text', 5, @(1, @(2)), @{ a = 1 }, $d, $i, [xml]'<a/>', [pscustomobject]@{ x = 1 } | Write-Output -NoEnumerate
+        }
+    }
+    $cc = New-MockConfig; $cc.discord.webhookUrl = ''; $cc.targets = @([pscustomobject]@{ type = 'chatty'; name = 'chatty' }); $out = @{}
+    Assert-Eq (Send-VAEvent -Config $cc -Event $failEvt -Outages $out) 1
+    Assert-Eq $out['chatty'] 0
+}
 It 'a plugin whose Wants hook throws does not stop delivery to the other targets' {
     & (Get-Module VeeamAware) {
         $script:wantsSent = [System.Collections.Generic.List[string]]::new()
@@ -859,12 +871,12 @@ $digestArgs = @{
     OtherSessions = @(New-MockSession -Name 'Prod VMs' -Result 'Success'); Repositories = @(Get-VARepositoryInfo (New-MockRepo 'NAS' 5000 2900))
 }
 It 'built-in types are registered' {
-    Assert-Eq ((Get-VATargetType | ForEach-Object Type | Sort-Object) -join ',') 'discord,teams,webhook'
+    Assert-Eq ((Get-VATargetType | ForEach-Object Type | Sort-Object) -join ',') 'discord,email,m365,teams,webhook'
     Assert (-not @(Get-VAPluginErrors).Count) 'plugin load errors'
 }
 It 'unknown types name the available ones' {
     $bad = New-MockConfig; $bad.targets = @([pscustomobject]@{ type = 'pager'; name = 'x' })
-    Assert (@(Test-VAConfig $bad | Where-Object { $_ -like '*available: discord, teams, webhook*' }).Count -eq 1) 'no type list'
+    Assert (@(Test-VAConfig $bad | Where-Object { $_ -like '*available: discord, email, m365, teams, webhook*' }).Count -eq 1) 'no type list'
 }
 It 'teams card: status band, local times, stays under the size limit' {
     $tt = [ordered]@{ type = 'teams'; name = 'teams'; url = 'https://example.webhook.office.com/x' }
@@ -1077,6 +1089,483 @@ It 'REST query dates ignore the culture' {
     finally { [cultureinfo]::CurrentCulture = $saved }
 }
 
+Write-Host 'E-mail'
+Set-VAStatePath (Join-Path $tmp 'mail-state.json')
+. (Join-Path $PSScriptRoot 'FakeSmtp.ps1')
+$mailCert = New-TestCertificate
+$mailSha = $mailCert.GetCertHashString([System.Security.Cryptography.HashAlgorithmName]::SHA256)
+$mailPw = Join-Path $tmp 'mail-password.json'
+Save-VASecret -Secret (ConvertTo-SecureString 'pä ss"wörd' -AsPlainText -Force) -Path $mailPw
+function New-MailTarget($Server, [hashtable]$With = @{}) {
+    $t = [ordered]@{ type = 'email'; name = 'mail'; server = 'localhost'; port = $Server.Port; security = 'starttls'; from = 'veeam@example.com'; to = @('ops@example.com'); certificateSha256 = $mailSha; timeoutSeconds = 5 }
+    foreach ($k in $With.Keys) { $t[$k] = $With[$k] }
+    $t
+}
+function Send-TestMail($Target, $Event = $mailEvt) {
+    $c = New-MockConfig; $c.discord.webhookUrl = ''; $c.targets = @($Target); $out = @{}
+    try { $null = Send-VAEvent -Config $c -Event $Event -Outages $out; $null } catch { $script:outage = $out['mail']; $_.Exception.Message }
+}
+$mailEvt = New-VAServiceAlertEvent -Down @([pscustomobject]@{ Name = 'VeeamMountSvc'; DisplayName = 'Mount <b>Dienst</b> Ä 🛑'; Status = 'Stopped'; StartType = 'Automatic' }) -Since @{ VeeamMountSvc = '2026-11-06T10:00:00Z' } -Now ([datetimeoffset]'2026-11-06T10:20:00Z')
+# Retries pause for seconds in real life; not here.
+& (Get-Module VeeamAware) { function script:Start-Sleep { } }
+
+It 'email: signs in over STARTTLS and delivers a readable message' {
+    $srv = Start-FakeSmtp -Certificate $mailCert -User 'veeam' -Password 'pä ss"wörd'
+    try {
+        $err = Send-TestMail (New-MailTarget $srv @{ username = 'veeam'; passwordFile = $mailPw; to = @('ops@example.com', 'me@example.com'); fromName = 'Veeam "Büro"' })
+        Assert (-not $err) "$err | $($srv.Log -join ' / ')"
+        $m = Read-TestMail $srv.Mail.ToArray()[0]
+        Assert-Eq $m.Headers['To'] 'ops@example.com, me@example.com'
+        Assert ($m.Headers['Subject'] -like '`[VeeamAware`] STOPPED: Mount <b>Dienst</b> Ä 🛑 on *') $m.Headers['Subject']
+        Assert ($m.Headers['Date'] -match '^\w{3}, \d\d \w{3} \d{4} \d\d:\d\d:\d\d [+-]\d{4}$') $m.Headers['Date']
+        Assert-Eq $m.Headers['Importance'] 'high'; Assert $m.Headers.Contains('References')
+        Assert ($m.Text -match 'Mount <b>Dienst</b> Ä 🛑')
+        Assert ($m.Html -match 'Mount &lt;b&gt;Dienst') 'names must be HTML-encoded'; Assert ($m.Html -notmatch '<b>Dienst')
+        Assert-Eq @($srv.Log | Where-Object { $_ -match '^S RCPT' }).Count 2
+        Assert (-not @($srv.Log | Where-Object { $_ -match '^C (AUTH|MAIL|RCPT|DATA)' })) 'something was sent before TLS'
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: TLS on connect, and a relay without a password' {
+    $tls = Start-FakeSmtp -Mode tls -Certificate $mailCert -Auth 'LOGIN' -User 'veeam' -Password 'pä ss"wörd'; $relay = Start-FakeSmtp -Mode plain -Auth ''
+    try {
+        Assert-Eq (Send-TestMail (New-MailTarget $tls @{ security = 'tls'; username = 'veeam'; passwordFile = $mailPw })) ''
+        Assert-Eq (Send-TestMail (New-MailTarget $relay @{ security = 'none'; certificateSha256 = '' })) ''
+        Assert-Eq "$($tls.Mail.Count),$($relay.Mail.Count)" '1,1'
+    }
+    finally { Stop-FakeSmtp $tls; Stop-FakeSmtp $relay }
+}
+It 'email: no password goes to an untrusted certificate or over plain text' {
+    $srv = Start-FakeSmtp -Certificate $mailCert; $plain = Start-FakeSmtp -Mode plain
+    try {
+        $with = @{ username = 'u'; passwordFile = $mailPw }
+        $err = Send-TestMail (New-MailTarget $srv ($with + @{ certificateSha256 = '' }))
+        Assert ($err -match 'not trusted' -and $err -match $mailSha) "$err"
+        $err = Send-TestMail (New-MailTarget $srv ($with + @{ certificateSha256 = 'AB' * 32 }))
+        Assert ($err -match 'not the one') "$err"
+        $err = Send-TestMail (New-MailTarget $plain $with)
+        Assert ($err -match 'does not offer STARTTLS') "$err"
+        Assert-Eq "$outage" '2'   # skipped for the rest of the run
+        foreach ($s in $srv, $plain) { Assert (-not @($s.Log | Where-Object { $_ -cmatch '^[CS] (AUTH|MAIL)' })) "$($s.Log -join ' / ')" }
+        $problems = Get-VAEmailProblems (Get-VAEmailSettings (New-MailTarget $plain ($with + @{ security = 'none' })))
+        Assert ("$problems" -match 'never sent unencrypted')
+        $forced = Get-VAEmailSettings (New-MailTarget $plain @{ security = 'none'; username = 'u' })
+        $msg = try { $null = Connect-VASmtp -Settings $forced -Password 'p' } catch { $_.Exception.Message }
+        Assert ($msg -match 'without TLS') "$msg"
+    }
+    finally { Stop-FakeSmtp $srv; Stop-FakeSmtp $plain }
+}
+It 'email: any certificate is accepted only when that is switched on, and a fingerprint still wins' {
+    $srv = Start-FakeSmtp -Certificate $mailCert -User 'u' -Password 'pä ss"wörd'
+    try {
+        $with = @{ username = 'u'; passwordFile = $mailPw; certificateSha256 = '' }
+        foreach ($off in $false, 'true', 'false', 1) {
+            $s = Get-VAEmailSettings (New-MailTarget $srv ($with + @{ allowUntrustedCertificate = $off }))
+            $msg = try { Close-VASmtp (Connect-VASmtp -Settings $s -Password 'pä ss"wörd'); '' } catch { $_.Exception.Message }
+            Assert ($msg -match 'not trusted') "accepted with '$off': $msg"
+        }
+        Assert-Eq (Get-VAEmailSettings (New-MailTarget $srv)).AllowAny $false
+        Assert ("$(Get-VAEmailProblems (Get-VAEmailSettings (New-MailTarget $srv @{ allowUntrustedCertificate = 'false' })))" -match 'true or false')
+        Assert-Eq (Send-TestMail (New-MailTarget $srv ($with + @{ allowUntrustedCertificate = $true }))) ''
+        Assert-Eq $srv.Mail.Count 1
+        $with.certificateSha256 = 'AB' * 32
+        Assert ((Send-TestMail (New-MailTarget $srv ($with + @{ allowUntrustedCertificate = $true }))) -match 'not the one')
+        # Accepting any certificate does not mean going without encryption.
+        $plain = Start-FakeSmtp -Mode plain
+        try { Assert ((Send-TestMail (New-MailTarget $plain @{ allowUntrustedCertificate = $true })) -match 'does not offer STARTTLS') } finally { Stop-FakeSmtp $plain }
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: a renewed certificate is approved from the test command, and only on a yes' {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'Test-VeeamAwareTarget.ps1'), [ref]$null, [ref]$null)
+    . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Approve-Certificate' }, $true).Extent.Text))
+    $srv = Start-FakeSmtp -Certificate $mailCert
+    $ConfigPath = Join-Path $tmp 'renew.json'
+    try {
+        foreach ($case in @(@{ Ask = $true; Say = 'n'; Ok = $false }, @{ Ask = $false; Say = 'y'; Ok = $false }, @{ Ask = $true; Say = 'y'; Ok = $true })) {
+            $old = New-MailTarget $srv @{ certificateSha256 = 'AB' * 32 }
+            @{ targets = @($old, @{ type = 'webhook'; name = 'other'; url = 'https://x.example' }); keep = 'me' } | ConvertTo-Json -Depth 5 | Set-Content $ConfigPath
+            $canAsk = $case.Ask; $say = $case.Say
+            function Read-Host { $say }
+            $ex = try { Test-VATarget -Config (New-MockConfig) -Target $old } catch { $_.Exception }
+            Assert-Eq $ex.Data['CertSha256'] $mailSha
+            Assert-Eq (Approve-Certificate $old $ex 6>$null) $case.Ok
+            $j = Get-Content -Raw $ConfigPath | ConvertFrom-Json
+            Assert-Eq $j.targets[0].certificateSha256 $(if ($case.Ok) { $mailSha } else { 'AB' * 32 }); Assert-Eq "$($j.keep) $($j.targets[1].url)" 'me https://x.example'
+        }
+        Test-VATarget -Config (New-MockConfig) -Target $old
+        Assert-Eq $srv.Mail.Count 1
+        # Now issued by somebody Windows trusts: the fingerprint goes, so the next renewal needs nothing.
+        $ex.Data['CertValid'] = $true
+        $j = Get-Content -Raw $ConfigPath | ConvertFrom-Json; $j.targets[0] | Add-Member allowUntrustedCertificate $true -Force; $j | ConvertTo-Json -Depth 5 | Set-Content $ConfigPath
+        Assert (Approve-Certificate $old $ex 6>$null)
+        $left = (Get-Content -Raw $ConfigPath | ConvertFrom-Json).targets[0].PSObject.Properties.Name
+        Assert (-not @($left | Where-Object { $_ -in 'certificateSha256', 'allowUntrustedCertificate' })) 'the normal check is not back on'
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: text slipped in before TLS starts is ignored' {
+    $srv = Start-FakeSmtp -Certificate $mailCert -Inject '250 AUTH PLAIN' -Auth ''
+    try {
+        $err = Send-TestMail (New-MailTarget $srv @{ username = 'u'; passwordFile = $mailPw })
+        Assert ($err -match 'no sign-in') "$err"; Assert (-not @($srv.Log | Where-Object { $_ -cmatch '^[CS] AUTH' })) 'believed an unprotected answer'
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: a server that quotes the sign-in back does not get the password into errors, state or digest' {
+    $b64 = { param($t) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($t)) }
+    foreach ($auth in 'PLAIN', 'LOGIN') {   # LOGIN sends the password on a line of its own
+        $srv = Start-FakeSmtp -Certificate $mailCert -Auth $auth -Replies @{ $(if ($auth -eq 'PLAIN') { 'AUTH' } else { 'PASS' }) = '500 5.5.1 unrecognized: {line}' }
+        try {
+            $ex = try { $null = Connect-VASmtp -Settings (Get-VAEmailSettings (New-MailTarget $srv @{ username = 'veeam'; passwordFile = $mailPw })) -Password 'pä ss"wörd' } catch { $_.Exception }
+            Assert-Eq $ex.Message "Mail server localhost:$($srv.Port) refused the sign-in as 'veeam' (500 5.5.1). Check the username and password."
+            foreach ($s in 'pä ss"wörd', (& $b64 'pä ss"wörd'), (& $b64 "`0veeam`0pä ss`"wörd")) { Assert (-not "$ex".Contains($s)) 'the password is in the error' }
+        }
+        finally { Stop-FakeSmtp $srv }
+    }
+}
+It 'email: a slow virus scan after the message is waited for' {
+    $srv = Start-FakeSmtp -Certificate $mailCert -SlowAccept 1.6
+    try {
+        $s = Get-VAEmailSettings (New-MailTarget $srv @{ timeoutSeconds = 1 })
+        Assert-Eq @(Send-VASmtpMessage -Settings $s -Message 'x').Count 0; Assert-Eq $srv.Mail.Count 1
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: a hanging or dropped TLS handshake counts as an outage' {
+    $srv = Start-FakeSmtp -Hang
+    try {
+        $s = Get-VAEmailSettings (New-MailTarget $srv @{ timeoutSeconds = 1; security = 'tls' })
+        $ex = try { $null = Connect-VASmtp -Settings $s } catch { $_.Exception }
+        Assert ([bool]$ex.Data['Outage']) "$ex"
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: a target with a wrong password is tried once per run, not once per event' {
+    $srv = Start-FakeSmtp -Certificate $mailCert -Password 'other'
+    try {
+        $c = New-MockConfig; $c.discord.webhookUrl = ''; $c.targets = @(New-MailTarget $srv @{ username = 'u'; passwordFile = $mailPw }); $out = @{}
+        1..4 | ForEach-Object { try { $null = Send-VAEvent -Config $c -Event $mailEvt -Outages $out } catch { } }
+        Assert-Eq @($srv.Log | Where-Object { $_ -cmatch '^S AUTH' }).Count 1
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: after a refused sign-in other runs wait too, until the time is up or the password changes' {
+    $srv = Start-FakeSmtp -Certificate $mailCert -Password 'new'
+    try {
+        $file = Join-Path $tmp 'pause-password.json'; Save-VASecret -Secret (ConvertTo-SecureString 'old' -AsPlainText -Force) -Path $file
+        $t = New-MailTarget $srv @{ name = 'paused'; username = 'u'; passwordFile = $file }
+        $tries = { @($srv.Log | Where-Object { $_ -cmatch '^S AUTH' }).Count }
+        Assert ((Send-TestMail $t) -match '535')
+        Assert ((Send-TestMail $t) -match 'refused earlier; trying again in 30 min'); Assert-Eq (& $tries) 1
+        Assert-Eq (Get-VAMailSignInWait -Settings (Get-VAEmailSettings $t) -Password 'old' -Now ([datetimeoffset]::UtcNow.AddMinutes(31))) 0
+        # Another target with the same account and password waits as well, though its password is in a file of its own...
+        $copy = Join-Path $tmp 'pause-copy.json'; Save-VASecret -Secret (ConvertTo-SecureString 'old' -AsPlainText -Force) -Path $copy
+        Assert ((Send-TestMail (New-MailTarget $srv @{ name = 'twin'; username = 'u'; passwordFile = $copy })) -match 'refused earlier'); Assert-Eq (& $tries) 1
+        # ...but one that has the right password is not held up, and does not end the other's wait.
+        $good = Join-Path $tmp 'pause-good.json'; Save-VASecret -Secret (ConvertTo-SecureString 'new' -AsPlainText -Force) -Path $good
+        Assert-Eq (Send-TestMail (New-MailTarget $srv @{ name = 'right'; username = 'u'; passwordFile = $good })) ''
+        Assert ((Send-TestMail $t) -match 'refused earlier'); Assert-Eq (& $tries) 2
+        # A test message always tries.
+        $null = try { Test-VATarget -Config (New-MockConfig) -Target $t } catch { }; Assert-Eq (& $tries) 3
+        Save-VASecret -Secret (ConvertTo-SecureString 'new' -AsPlainText -Force) -Path $file; (Get-Item $file).LastWriteTimeUtc = [datetime]::UtcNow.AddSeconds(5)
+        Assert-Eq (Send-TestMail $t) ''; Assert-Eq $srv.Mail.Count 2
+        Assert (-not (Read-VAState).mailSignIns.Contains('paused'))
+        Assert ((Get-Content -Raw (Join-Path $tmp 'mail-state.json')) -notmatch '"(old|new)"') 'a password is in the state'
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: refused recipients are named in the digest while the others get the mail' {
+    $srv = Start-FakeSmtp -Certificate $mailCert -Replies @{ 'RCPT TO:<gone@example.com>' = '451 4.7.1 greylisted' }
+    try {
+        $c = New-MockConfig; $c.discord.webhookUrl = ''; $c.targets = @(New-MailTarget $srv @{ name = 'ops.mail'; to = @('ops@example.com', 'gone@example.com') })
+        Assert-Eq (Send-VAEvent -Config $c -Event $mailEvt -Track) 1
+        Assert-Eq $srv.Mail.Count 1
+        Assert ((Get-VATargetNote -Config $c -State (Read-VAState)) -match "'ops.mail' has delivery problems.*gone@example.com") 'a name with a dot is not found, or nothing was recorded'
+        $c.targets[0].to = @('ops@example.com')
+        $null = Send-VAEvent -Config $c -Event $mailEvt -Track
+        Assert-Eq (Get-VATargetNote -Config $c -State (Read-VAState)) ''
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: a wrong password is not an outage and never shows up in the error' {
+    $srv = Start-FakeSmtp -Certificate $mailCert -User 'u' -Password 'other'
+    try {
+        $err = Send-TestMail (New-MailTarget $srv @{ username = 'u'; passwordFile = $mailPw })
+        Assert ($err -match "sign-in as 'u'.*535") "$err"; Assert ($err -notmatch 'wörd|cMOk'); Assert-Eq "$outage" '2'
+        Assert-Eq @($srv.Log | Where-Object { $_ -eq 'CONNECT' }).Count 1
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: "try later" is retried, a refused recipient does not cost the others, and a doubtful delivery is not repeated' {
+    $later = Start-FakeSmtp -Certificate $mailCert -Replies @{ 'MAIL' = @('451 greylisted') }
+    $down = Start-FakeSmtp -Certificate $mailCert -Replies @{ 'MAIL' = '451 greylisted' }
+    $drop = Start-FakeSmtp -Certificate $mailCert -Replies @{ 'DROP' = $true }
+    $no = Start-FakeSmtp -Certificate $mailCert -Replies @{ 'RCPT' = '550 no such user' }
+    try {
+        Assert-Eq (Send-TestMail (New-MailTarget $later)) ''; Assert-Eq $later.Mail.Count 1
+        Assert ((Send-TestMail (New-MailTarget $down)) -match '451'); Assert-Eq $outage 1
+        Assert-Eq @($down.Log | Where-Object { $_ -eq 'CONNECT' }).Count 3
+        Assert ((Send-TestMail (New-MailTarget $drop)) -match 'closed|stopped'); Assert-Eq @($drop.Log | Where-Object { $_ -eq 'CONNECT' }).Count 1
+        Assert ((Send-TestMail (New-MailTarget $no)) -match '550'); Assert-Eq "$outage" '0'
+        $s = Get-VAEmailSettings (New-MailTarget $later @{ to = 'a@example.com; b@example.com,a@example.com' })
+        Assert-Eq ($s.To -join ',') 'a@example.com,b@example.com'
+    }
+    finally { $later, $down, $drop, $no | ForEach-Object { Stop-FakeSmtp $_ } }
+}
+It 'email: an unreachable or silent server counts as an outage and does not hang' {
+    $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0); $l.Start(); $port = $l.LocalEndpoint.Port; $l.Stop()
+    Assert ((Send-TestMail (New-MailTarget @{ Port = $port } @{ server = '127.0.0.1' })) -match 'Cannot reach'); Assert-Eq $outage 1
+    $srv = Start-FakeSmtp -Hang
+    try {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $s = Get-VAEmailSettings (New-MailTarget $srv @{ timeoutSeconds = 1 })
+        $ex = try { Send-VASmtpMessage -Settings $s -Message 'x' -Attempts 1 } catch { $_.Exception }
+        Assert ([bool]$ex.Data['Outage']) "$ex"; Assert ($sw.Elapsed.TotalSeconds -lt 4) "took $($sw.Elapsed.TotalSeconds)s"
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: every kind of report renders, and nothing in it can add markup, headers or commands' {
+    $evil = "a`r`nBcc: x@y.z`r`n.`r`nQUIT <script>alert(1)</script>"
+    $now = [datetimeoffset]::UtcNow
+    $repo = Get-VARepositoryInfo ([pscustomobject]@{ id = '1'; name = $evil; capacityGB = 1000; freeGB = 40; isOnline = $false })
+    $sess = New-VASessionEvent -Config (Get-VADefaultConfig) -Summary (Get-VASessionSummary -Session (New-MockSession -Name $evil -Result 'Failed' -Message $evil) -TaskSessions @(New-MockTask $evil 'Failed' 0 $evil))
+    $runs = @((New-MockSession -Name $evil -Result 'Failed' -Message $evil), (New-MockSession -Name 'Fine'))
+    $digest = New-VADigestEvent -From $now.AddDays(-1) -To $now -Report (New-VADigestReport -Config (Get-VADefaultConfig) -From $now.AddDays(-1) -To $now -OtherSessions $runs -HistorySessions $runs -Repositories @($repo) -AnalyzerViolations 1)
+    $low = New-VARepositoryAlertEvent -Info $repo -Level 'critical'
+    $s = Get-VAEmailSettings (New-MailTarget @{ Port = 25 })
+    foreach ($ev in $sess, $digest, $low, $mailEvt) {
+        $raw = New-VAEmailMessage -Event $ev -Settings $s
+        Assert ($raw -notmatch '[^\x00-\x7F]') 'the message must be plain ASCII'
+        Assert (-not @($raw -split "`r`n" | Where-Object { $_.Length -gt 998 })) 'a line is too long for SMTP'
+        Assert ($raw -notmatch '(?m)^(Bcc:|\.)') 'a name added a header or an end-of-message line'
+        $m = Read-TestMail ($raw -replace "`r`n", "`n")
+        Assert ($m.Html -match '</html>' -and $m.Html -notmatch '<script') 'markup got through'; Assert ($m.Text.Length -gt 20)
+        foreach ($tag in 'table', 'tr', 'td', 'div') { Assert-Eq @([regex]::Matches($m.Html, "<$tag[ >]")).Count @([regex]::Matches($m.Html, "</$tag>")).Count }
+    }
+    Assert-Eq (Get-VAEmailSubject $digest).Substring(0, 26) '[VeeamAware] daily digest:'
+}
+It 'email: only warnings and worse by default, plus recoveries and digests' {
+    $c = New-MockConfig; $wants = { param($sev, $with = @{}, $resolved = $false, $kind = 'session')
+        $t = New-MailTarget @{ Port = 25 } $with
+        Test-VATargetWants $c $t (New-VAEvent -Kind $kind -Severity $sev -Title 't' -Resolved:$resolved -Report (New-VATestReport)) }
+    Assert-Eq "$(& $wants 'success') $(& $wants 'warning') $(& $wants 'critical')" 'False True True'
+    Assert (& $wants 'success' @{} $true); Assert (& $wants 'success' @{} $false 'digest'); Assert (& $wants 'success' @{ minSeverity = 'info' })
+    Assert (-not (& $wants 'warning' @{ minSeverity = 'critical' }))
+}
+It 'email: bad settings are named, and hostile addresses are refused' {
+    $check = { param($with) "$(Get-VAEmailProblems (Get-VAEmailSettings (New-MailTarget @{ Port = 25 } $with)))" }
+    Assert-Eq (& $check @{}) ''
+    foreach ($case in @(@{ server = 'a b' }, 'server'), @(@{ security = 'ssl' }, 'security'), @(@{ port = 70000 }, 'port'), @(@{ from = '' }, 'from'), @(@{ to = @() }, 'to needs'),
+        @(@{ to = @("a@b.c>`r`nRCPT TO:<x@y.z") }, 'not an e-mail'), @(@{ from = "a@b.c`n" + 'DATA@x' }, 'from'), @(@{ username = 'u' }, 'passwordFile'), @(@{ username = 'u'; passwordFile = 'secrets\nope.json' }, 'does not exist'), @(@{ certificateSha256 = '12' }, '64 hex')) {
+        Assert ((& $check $case[0]) -match $case[1]) "$($case[1]): '$(& $check $case[0])'"
+    }
+}
+It 'email: the installer checks the server, asks about a self-signed certificate and encrypts the password' {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'Install-VeeamAware.ps1'), [ref]$null, [ref]$null)
+    foreach ($n in 'Read-Choice', 'Read-YesNo', 'Read-Number', 'Read-Text', 'Read-MailTo', 'Read-EmailOptions') {
+        . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+    }
+    $srv = Start-FakeSmtp -Certificate $mailCert -User 'veeam@example.com' -Password 's3cret!'
+    $saved = @{}
+    function Resolve-VAPath($p) { Join-Path $tmp ($p -replace '\\', '-') }
+    $script:pw = [System.Collections.Generic.Queue[string]]::new()
+    function Read-Host([switch]$AsSecureString) { ConvertTo-SecureString $script:pw.Dequeue() -AsPlainText -Force }
+    $script:typed = [System.Collections.Generic.Queue[string]]::new()
+    function Read-VAInput($Prompt, $Default, $Note, $Wait) { if (-not $script:typed.Count) { throw "nothing typed for '$Prompt'" }; $script:typed.Dequeue() }
+    try {
+        # A server name and addresses the config check would refuse are asked again. Then: trust the certificate,
+        # a wrong password, and the right one on the second try.
+        'typo', 's3cret!' | ForEach-Object { $script:pw.Enqueue($_) }
+        foreach ($a in 'localhost.', 'localhost', '1', "$($srv.Port)", 'veeam@example.com', 'jürgen@example.com', 'v@example.com.', '', 'nobody', 'ops@example.com, me@example.com', '1', 'y', '') { $script:typed.Enqueue($a) }
+        $o = Read-EmailOptions 'email-test' 3>$null 6>$null
+        Assert-Eq $o.certificateSha256 $mailSha; Assert-Eq $o.from 'veeam@example.com'; Assert-Eq ($o.to -join ',') 'ops@example.com,me@example.com'
+        Assert-Eq $o.passwordFile 'secrets\email-test-password.json'
+        Assert-Eq ([pscredential]::new('x', $o.secret).GetNetworkCredential().Password) 's3cret!'
+        Assert (-not (Test-Path (Resolve-VAPath $o.passwordFile))) 'saved before the target was added'
+        Assert (@($srv.Log) -match '^S AUTH').Count
+        Assert-Eq $srv.Mail.Count 0
+        # Saying no to the certificate and to saving anyway adds nothing.
+        foreach ($a in 'localhost', '1', "$($srv.Port)", '', 'a@example.com', 'b@example.com', '3', 'n') { $script:typed.Enqueue($a) }
+        Assert ($null -eq (Read-EmailOptions 'email-no' 3>$null 6>$null))
+        foreach ($a in 'localhost', '1', "$($srv.Port)", '', 'a@example.com', 'b@example.com', '2') { $script:typed.Enqueue($a) }
+        $o = Read-EmailOptions 'email-any' 3>$null 6>$null
+        Assert ($o.allowUntrustedCertificate -is [bool] -and $o.allowUntrustedCertificate); Assert (-not $o.ContainsKey('certificateSha256'))
+    }
+    finally { Stop-FakeSmtp $srv }
+}
+It 'email: the shipped example is replaced by the first real one' {
+    $j = & { Get-Content -Raw (Join-Path $root 'config\config.example.json') | ConvertFrom-Json }
+    Assert-Eq (Get-VAFreeTargetName $j 'email') 'email'
+    $null = Add-VASetupTarget -Json $j -Type email -Url 'smtp://mail.corp.local:25' -Options @{ server = 'mail.corp.local'; security = 'none'; from = 'v@corp.local'; to = @('a@corp.local') }
+    Assert-Eq @($j.targets | Where-Object type -eq 'email').Count 1
+}
+It 'email: setup adds it without a URL, keeps its password file in view and allows several on one server' {
+    $j = '{}' | ConvertFrom-Json
+    $o = @{ server = 'mail.corp.local'; security = 'none'; port = 25; from = 'v@corp.local'; to = @('a@corp.local') }
+    $n1 = Add-VASetupTarget -Json $j -Type email -Url 'smtp://mail.corp.local:25' -MinSeverity warning -Options $o
+    $n2 = Add-VASetupTarget -Json $j -Type email -Url 'smtp://mail.corp.local:25' -Options $o
+    Assert-Eq "$n1,$n2" 'email,email-2'
+    Assert (-not $j.targets[0].PSObject.Properties['url'])
+    Assert-Eq (Format-VAMaskedUrl (Get-VASetupTargets $j)[0].Url) 'mail.corp.local:25'
+    $j.targets[0] | Add-Member passwordFile 'secrets\m.json'
+    Assert (@(Get-VASetupSecretFiles $j -Name 'email') -contains 'secrets\m.json')
+    $threw = $false; try { $null = Add-VASetupTarget -Json $j -Type email -Url 'smtp://x:25' } catch { $threw = $_.Exception.Message -match 'from must' }
+    Assert $threw 'an email target without addresses was added'
+    $j.targets[0] | Add-Member enabled $false -Force
+    Assert-Eq (Get-VAFreeTargetName $j 'email') 'email'.Insert(5, '-3')
+}
+
+It 'email: a username for Microsoft 365 is refused, a connector is fine' {
+    foreach ($h in 'smtp.office365.com', 'smtp-mail.outlook.com', 'contoso-com.mail.protection.outlook.com') {
+        $t = New-MailTarget @{ Port = 587 } @{ server = $h }
+        Assert-Eq "$(Get-VAEmailProblems (Get-VAEmailSettings $t))" ''
+        $t.username = 'u'; $t.passwordFile = $mailPw
+        Assert ("$(Get-VAEmailProblems (Get-VAEmailSettings $t))" -match 'type m365') $h
+    }
+    Assert-Eq "$(Get-VAEmailProblems (Get-VAEmailSettings (New-MailTarget @{ Port = 587 } @{ server = 'notoffice365.com'; username = 'u'; passwordFile = $mailPw })))" ''
+}
+$m365Secret = Join-Path $tmp 'm365-secret.json'
+Save-VASecret -Secret (ConvertTo-SecureString 's3cr3t&=+%~value' -AsPlainText -Force) -Path $m365Secret
+function New-M365Target([hashtable]$With = @{}) {
+    $t = [ordered]@{ type = 'm365'; name = 'mail'; tenantId = '11111111-2222-3333-4444-555555555555'; clientId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'; secretFile = $m365Secret; from = 'veeam@contoso.com'; to = @('ops@contoso.com', 'me@contoso.com') }
+    foreach ($k in $With.Keys) { $t[$k] = $With[$k] }
+    $t
+}
+function Use-M365($Server, $Certificate) {
+    & (Get-Module VeeamAware) { param($u, $c) $script:VAM365Login = $u; $script:VAM365Graph = $u; $script:VAM365Tokens = @{}; $script:testCert = $c
+        if ($c) { function script:Get-VAM365Certificate { $script:testCert } } } $Server.Url $Certificate
+}
+It 'm365: signs in with a client secret and sends the same mail through Graph, one sign-in for several mails' {
+    $srv = Start-FakeM365
+    try {
+        Use-M365 $srv
+        Assert-Eq (Send-TestMail (New-M365Target)) ''; Assert-Eq (Send-TestMail (New-M365Target)) ''
+        $r = $srv.Seen.ToArray()
+        Assert-Eq $r.Count 3
+        Assert-Eq $r[0].Path '/11111111-2222-3333-4444-555555555555/oauth2/v2.0/token'
+        $f = [System.Web.HttpUtility]::ParseQueryString($r[0].Body)
+        Assert-Eq $f['client_secret'] 's3cr3t&=+%~value'; Assert-Eq $f['grant_type'] 'client_credentials'; Assert ($f['scope'] -like '*/.default')
+        Assert-Eq $r[1].Path '/v1.0/users/veeam%40contoso.com/sendMail'; Assert ($r[1].Type -like 'text/plain*'); Assert-Eq $r[1].Auth 'Bearer tok-1'
+        $m = Read-TestMail ([Text.Encoding]::ASCII.GetString([Convert]::FromBase64String($r[1].Body)) -replace "`r`n", "`n")
+        Assert-Eq $m.Headers['To'] 'ops@contoso.com, me@contoso.com'; Assert ($m.Headers['From'] -like '*<veeam@contoso.com>'); Assert ($m.Text -match 'Ä 🛑')
+    }
+    finally { Stop-FakeM365 $srv }
+}
+It 'm365: signs in with a certificate; the statement is exactly what Microsoft asks for' {
+    $srv = Start-FakeM365
+    try {
+        Use-M365 $srv $mailCert
+        $err = Send-TestMail (New-M365Target @{ secretFile = ''; certificateThumbprint = '‎ab ' * 20 })
+        Assert (-not $err) "$err"
+        $f = [System.Web.HttpUtility]::ParseQueryString($srv.Seen.ToArray()[0].Body)
+        Assert-Eq $f['client_assertion_type'] 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'; Assert ($null -eq $f['client_secret'])
+        $h, $b, $sig = $f['client_assertion'].Split('.')
+        $raw = { param($x) $x = $x.Replace('-', '+').Replace('_', '/'); , [Convert]::FromBase64String($x.PadRight([int][Math]::Ceiling($x.Length / 4) * 4, '=')) }
+        $head = [Text.Encoding]::UTF8.GetString((& $raw $h)) | ConvertFrom-Json; $claims = [Text.Encoding]::UTF8.GetString((& $raw $b)) | ConvertFrom-Json
+        Assert-Eq "$($head.alg) $($head.typ)" 'PS256 JWT'; Assert-Eq ([Convert]::ToHexString((& $raw $head.'x5t#S256'))) $mailSha
+        Assert-Eq $claims.iss 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'; Assert-Eq $claims.sub $claims.iss; Assert-Eq ($claims.exp - $claims.nbf) 600
+        Assert ($claims.aud -like '*/11111111-2222-3333-4444-555555555555/oauth2/v2.0/token')
+        $pub = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($mailCert)
+        Assert ($pub.VerifyData([Text.Encoding]::ASCII.GetBytes("$h.$b"), (& $raw $sig), [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pss)) 'the signature does not fit'
+        # The test certificate runs out within a month: worth a line in the digest, even when nothing was sent.
+        $s = Get-VAM365Settings (New-M365Target @{ secretFile = ''; certificateThumbprint = 'ab' * 20 })
+        Assert ((Get-VAM365ExpiryWarning $s) -match 'expires (in 1|within a) day')
+        $c = New-MockConfig; $c.targets = @(New-M365Target @{ secretFile = ''; certificateThumbprint = 'ab' * 20 })
+        Assert ((Get-VATargetNote -Config $c -State (Read-VAState)) -match "'mail': the sign-in certificate expires") 'the digest does not mention it'
+        Assert-Eq (Get-VAM365ExpiryWarning $s -Now ([datetime]::Now.AddDays(-60))) ''
+    }
+    finally { Stop-FakeM365 $srv; Import-Module (Join-Path $root 'src\VeeamAware.psm1') -Force; Set-VAStatePath (Join-Path $tmp 'mail-state.json'); & (Get-Module VeeamAware) { function script:Start-Sleep { } } }
+}
+It 'm365: refusals say what to do, stop further tries in the run and never pass on secrets or server text' {
+    $evil = '"error_description":"s3cr3t&=+%~value LEAK","error":"invalid_client"'
+    $cases = @(
+        @{ Login = @{ Code = 401; Body = "{$evil,`"error_codes`":[7000222]}" }; Say = 'AADSTS7000222.*expired'; Down = '2' }
+        @{ Login = @{ Code = 400; Body = "{$evil,`"error_codes`":[90002]}" }; Say = 'no tenant'; Down = '2' }
+        @{ Login = @{ Code = 400; Body = 'LEAK not json' }; Say = 'refused the sign-in \(400\)'; Down = '2' }
+        @{ Login = @{ Code = 503; Body = '' }; Say = '503'; Down = '1' }
+        @{ Login = @{ Code = 200; Body = '{"access_token":"tok-1\r\nLEAK"}' }; Say = 'refused the sign-in'; Down = '2' }
+        @{ Mail = @{ Code = 403; Body = '{"error":{"code":"ErrorAccessDenied","message":"LEAK"}}' }; Say = 'ErrorAccessDenied.*may not send as veeam'; Down = '2' }
+        @{ Mail = @{ Code = 404; Body = '{"error":{"code":"ErrorInvalidUser","message":"LEAK"}}' }; Say = 'No mailbox veeam@contoso.com'; Down = '2' }
+        @{ Mail = @{ Code = 400; Body = '{"error":{"code":"a b<script>","message":"LEAK"}}' }; Say = 'did not take the mail \(400\)'; Down = '0' }
+        @{ Mail = @{ Code = 302; Body = ''; Location = 'https://elsewhere.example/' }; Say = '.'; Down = '[01]' }
+    )
+    foreach ($c in $cases) {
+        $a = @{}; foreach ($k in 'Login', 'Mail') { if ($c.ContainsKey($k)) { $a[$k] = @($c[$k]) } }
+        $srv = Start-FakeM365 @a
+        try {
+            Use-M365 $srv
+            $err = Send-TestMail (New-M365Target)
+            Assert ($err -match $c.Say) "$($c.Say): $err"; Assert ($err -notmatch 'LEAK|s3cr3t|tok-|script') $err
+            Assert ("$outage" -match "^$($c.Down)$") "$($c.Say): outage $outage"
+        }
+        finally { Stop-FakeM365 $srv }
+    }
+}
+It 'm365: waits when asked to, renews a withdrawn token once, and does not repeat a doubtful delivery' {
+    $busy = Start-FakeM365 -Mail @(@{ Code = 429; Retry = 7; Body = '' }, @{ Code = 202; Body = '' })
+    $stale = Start-FakeM365 -Mail @(@{ Code = 401; Body = '' }, @{ Code = 202; Body = '' })
+    $broken = Start-FakeM365 -Mail @(@{ Code = 504; Body = '' })
+    $blip = Start-FakeM365 -Login @(@{ Code = 502; Body = '' }, @{ Code = 200; Body = '{"expires_in":3599,"access_token":"t"}' })
+    try {
+        Use-M365 $busy; Assert-Eq (Send-TestMail (New-M365Target)) ''; Assert-Eq $busy.Seen.Count 3
+        Use-M365 $stale; Assert-Eq (Send-TestMail (New-M365Target)) ''; Assert-Eq @($stale.Seen.ToArray())[-1].Auth 'Bearer tok-2'; Assert-Eq $stale.Seen.Count 4
+        Use-M365 $blip; Assert-Eq (Send-TestMail (New-M365Target @{ mailbox = 'svc@contoso.onmicrosoft.com' })) ''; Assert-Eq $blip.Seen.Count 3
+        Assert-Eq @($blip.Seen.ToArray())[-1].Path '/v1.0/users/svc%40contoso.onmicrosoft.com/sendMail'
+        Use-M365 $broken; Assert ((Send-TestMail (New-M365Target)) -match '504'); Assert-Eq $outage 1; Assert-Eq $broken.Seen.Count 2
+    }
+    finally { $busy, $stale, $broken, $blip | ForEach-Object { Stop-FakeM365 $_ } }
+}
+It 'm365: bad settings are named, and setup handles it like the other mail target' {
+    $check = { param($with) "$(Get-VAM365Problems (Get-VAM365Settings (New-M365Target $with)))" }
+    Assert-Eq (& $check @{}) ''; Assert-Eq (& $check @{ tenantId = 'contoso.onmicrosoft.com' }) ''
+    foreach ($case in @(@{ tenantId = '' }, 'tenantId'), @(@{ tenantId = 'x/../y.com' }, 'tenantId'), @(@{ clientId = 'app' }, 'clientId'), @(@{ secretFile = '' }, 'either'), @(@{ certificateThumbprint = 'ab' * 20 }, 'either'),
+        @(@{ secretFile = ''; certificateThumbprint = 'ab' }, '40 hex'), @(@{ secretFile = 'secrets\nope.json' }, 'does not exist'), @(@{ from = 'x' }, 'from'), @(@{ to = @() }, 'to needs')) {
+        Assert ((& $check $case[0]) -match $case[1]) "$($case[1]): '$(& $check $case[0])'"
+    }
+    $j = Get-Content -Raw (Join-Path $root 'config\config.example.json') | ConvertFrom-Json
+    $t = New-M365Target; $o = @{}; foreach ($k in 'tenantId', 'clientId', 'secretFile', 'from', 'to') { $o[$k] = $t[$k] }
+    Assert-Eq (Add-VASetupTarget -Json $j -Type m365 -Url 'm365://veeam@contoso.com' -MinSeverity warning -Options $o) 'm365'
+    $mine = @($j.targets | Where-Object type -eq 'm365')
+    Assert-Eq $mine.Count 1; Assert (-not $mine[0].PSObject.Properties['url']); Assert (@(Get-VASetupSecretFiles $j -Name 'm365') -contains $m365Secret)
+    Assert-Eq (Format-VAMaskedUrl (Get-VASetupTargets $j | Where-Object Type -eq 'm365').Url) 'veeam@contoso.com'
+}
+It 'm365: the installer signs in to check, and leaves nothing behind when cancelled' {
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'Install-VeeamAware.ps1'), [ref]$null, [ref]$null)
+    foreach ($n in 'Read-Choice', 'Read-Text', 'Read-MailTo', 'Read-M365Options') {
+        . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+    }
+    $srv = Start-FakeM365 -Login @(@{ Code = 401; Body = '{"error_codes":[7000215]}' }, @{ Code = 200; Body = '{"expires_in":3599,"access_token":"t"}' }, @{ Code = 401; Body = '{}' })
+    $dir = Join-Path $tmp 'm365-setup'; New-Item -ItemType Directory $dir -Force | Out-Null
+    function Resolve-VAPath($p) { Join-Path $dir ($p -replace '\\', '-') }
+    function Read-Host([switch]$AsSecureString) { ConvertTo-SecureString 'shh' -AsPlainText -Force }
+    $script:typed = [System.Collections.Generic.Queue[string]]::new()
+    function Read-VAInput($Prompt, $Default, $Note, $Wait) { if (-not $script:typed.Count) { throw "nothing typed for '$Prompt'" }; $script:typed.Dequeue() }
+    try {
+        Use-M365 $srv
+        $ids = '11111111-2222-3333-4444-555555555555', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'veeam@contoso.com', 'ops@contoso.com', '3'
+        foreach ($a in @($ids) + 'y') { $script:typed.Enqueue($a) }
+        $o = Read-M365Options 'm365-x' 3>$null 6>$null
+        Assert-Eq $o.secretFile 'secrets\m365-x-secret.json'; Assert-Eq $o.secret.Length 3
+        foreach ($a in @($ids) + 'n') { $script:typed.Enqueue($a) }
+        Assert ($null -eq (Read-M365Options 'm365-y' 3>$null 6>$null))
+        Assert-Eq @(Get-ChildItem $dir).Count 0
+        # A certificate made here (stand-ins: nothing touches a real store) goes again, key included, when cancelled.
+        $script:did = [System.Collections.Generic.List[string]]::new()
+        function New-SelfSignedCertificate { param($Subject, $CertStoreLocation, $KeyExportPolicy, $KeyAlgorithm, $KeyLength, $KeyUsage, $HashAlgorithm, $NotAfter) $script:did.Add("new $CertStoreLocation $KeyExportPolicy"); [pscustomobject]@{ Thumbprint = 'CD' * 20 } }
+        function Get-Item { param($LiteralPath) [pscustomobject]@{ RawData = [byte[]](1, 2, 3) } }
+        function Remove-Item { param($LiteralPath, [switch]$DeleteKey, [switch]$Force, $ErrorAction) $script:did.Add("remove $LiteralPath $DeleteKey") }
+        function Get-VAM365Token { throw 'not uploaded yet' }
+        foreach ($a in @($ids[0..3]) + '1', '', 'n') { $script:typed.Enqueue($a) }
+        Assert ($null -eq (Read-M365Options 'm365-z' 3>$null 6>$null))
+        Assert-Eq $script:did[0] 'new Cert:\LocalMachine\My NonExportable'; Assert-Eq $script:did[1] "remove Cert:\LocalMachine\My\$('CD' * 20) True"; Assert ($script:did[2] -like '*.cer False')
+        # Choosing an existing certificate can be cancelled.
+        foreach ($a in @($ids[0..3]) + '2', '') { $script:typed.Enqueue($a) }
+        Assert ($null -eq (Read-M365Options 'm365-w' 3>$null 6>$null))
+    }
+    finally { Stop-FakeM365 $srv }
+}
+Import-Module (Join-Path $root 'src\VeeamAware.psm1') -Force   # drop the Start-Sleep stand-in
 Write-Host 'PowerShell data source'
 . (Join-Path $PSScriptRoot 'MockVeeam.ps1')
 & (Get-Module VeeamAware) {
@@ -2051,7 +2540,7 @@ It 'Send-VAEvent -Outages: skips a target after two outages; the healthy one sti
     Assert-Eq $script:attempts['steady'] 4
     $only = New-OutageConfig 'flaky'
     $why = try { Send-VAEvent -Config $only -Event $anEvent -Outages $o; '' } catch { $_.Exception.Message }
-    Assert-Eq $why 'All targets failed: flaky: skipped, unreachable earlier in this run'
+    Assert-Eq $why 'All targets failed: flaky: skipped, unreachable or misconfigured earlier in this run'
     Assert-Eq $script:attempts['flaky'] 2
 }
 It 'Send-VAEvent -Outages: a rejection does not count, and a success resets the count' {
@@ -2232,6 +2721,21 @@ It 'digest script: a digest without a repositories section is sent and its marke
     Assert ($code -eq 0) "exit $code`: $output"
     Assert (@(Get-Sent | Where-Object { $_ -like 'digest|*' }).Count -eq 1) "not sent: $output"
     Assert (([datetimeoffset](Get-SandboxState).digests.daily) -gt [datetimeoffset]::UtcNow.AddHours(-1)) 'marker did not move'
+}
+It 'digest names a target that keeps failing, until it works again' {
+    Set-Sandbox @{ sessions = @(New-RunMock 'Job'); reject = @('Job*') }
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareWatch.ps1'
+    $s = Get-SandboxState
+    Assert ($s.targetErrors.main.error -match '400') "not recorded: $output"
+    $cfg = New-MockConfig; $cfg.targets = @([pscustomobject]@{ type = 'webhook'; name = 'main'; url = 'https://x.example' })
+    $note = Get-VATargetNote -Config $cfg -State $s -Now ([datetimeoffset]::UtcNow.AddHours(3))
+    Assert ($note -match "'main' has delivery problems for 3h.*400") "$note"
+    Assert-Eq (Get-VATargetNote -Config (New-MockConfig) -State $s) ''   # a target that is gone
+    $s.digests.daily = $twoDaysAgo; $s | ConvertTo-Json -Depth 9 | Set-Content (Join-Path $e2e 'state\state.json')
+    $null = Invoke-Sandbox 'Invoke-VeeamAwareDigest.ps1' '-Name', 'daily', '-WhatIf'
+    Assert ((Get-SandboxState).targetErrors.Contains('main')) 'a preview changed the state'
+    Assert-Eq (Invoke-Sandbox 'Invoke-VeeamAwareDigest.ps1' '-Scheduled') 0
+    Assert (-not (Get-SandboxState).targetErrors.Contains('main')) 'still listed after a delivery'
 }
 It 'watcher: a first session that always fails with 400 does not hold back the later ones' {
     Set-Sandbox @{ sessions = @((New-RunMock 'Poison' 'Success' 20), (New-RunMock 'Second' 'Success' 15), (New-RunMock 'Third' 'Failed' 10)); reject = @('Poison*') }

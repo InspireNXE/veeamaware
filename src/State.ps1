@@ -24,6 +24,8 @@ function New-VAState {
         repositorySpace   = [ordered]@{}   # repository id -> daily readings [{ d: yyyy-MM-dd, free: GB, cap: GB }]
         digestAnalyzer    = [ordered]@{}   # digest name -> analyzer violation count at its last run
         health            = New-VAHealthState   # see Health.ps1
+        targetErrors      = [ordered]@{}   # target name -> { since, error } while its last delivery failed (for the digest)
+        mailSignIns       = [ordered]@{}   # email target name -> { account, file, saved, at } of a refused sign-in (see Targets\Email.ps1)
         flapping          = [ordered]@{}   # fingerprint -> recent changes and flapping status (see Flapping.ps1)
     }
 }
@@ -65,7 +67,7 @@ function Read-VAState {
     }
     if ($null -eq $state.repositoryLevels) { $state.repositoryLevels = [ordered]@{} }
     if ($null -eq $state.digests) { $state.digests = [ordered]@{} }
-    foreach ($k in 'repositorySpace', 'digestAnalyzer', 'flapping') { if ($state[$k] -isnot [System.Collections.IDictionary]) { $state[$k] = [ordered]@{} } }
+    foreach ($k in 'repositorySpace', 'digestAnalyzer', 'flapping', 'targetErrors', 'mailSignIns') { if ($state[$k] -isnot [System.Collections.IDictionary]) { $state[$k] = [ordered]@{} } }
     foreach ($fp in @($state.flapping.Keys)) {
         $f = $state.flapping[$fp]
         if ($f -isnot [System.Collections.IDictionary]) { $state.flapping.Remove($fp); continue }
@@ -129,6 +131,42 @@ function Add-VANotifiedSession {
         $s.notifiedSessions = @($s.notifiedSessions) + $SessionId
         return $true
     }
+}
+
+function Set-VATargetResult {
+    <# Remembers that a target's last delivery failed, and since when, or forgets it after a success. Never throws. #>
+    param([Parameter(Mandatory)][string]$Target, [string]$ErrorText)
+    $targetName = $Target; $failText = Limit-VAText $ErrorText 300   # Invoke-VAWithMutex has its own $Name; avoid the dynamic-scope clash
+    try {
+        if (-not $failText) {
+            if ((Read-VAState).targetErrors.Contains($targetName)) { Update-VAState { param($s) $s.targetErrors.Remove($targetName) } | Out-Null }
+            return
+        }
+        Update-VAState {
+            param($s)
+            $old = $s.targetErrors[$targetName]
+            $since = if ($old -is [System.Collections.IDictionary]) { ConvertTo-VADate $old['since'] }
+            $s.targetErrors[$targetName] = [ordered]@{ since = (ConvertTo-VAIsoString $(if ($since) { $since } else { [datetimeoffset]::UtcNow })); error = $failText }
+        } | Out-Null
+    }
+    catch { Write-VALog "Could not record the state of target '$targetName': $($_.Exception.Message)" -Level Debug }
+}
+
+function Get-VATargetNote {
+    <#
+    One digest line per target whose last delivery failed, so it is heard about where delivery still works, and one
+    for a Microsoft 365 certificate that runs out. That is checked here because the target itself may send rarely.
+    #>
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$State, [datetimeoffset]$Now = [datetimeoffset]::UtcNow)
+    $lines = foreach ($t in @(Get-VATargets $Config)) {
+        $soon = if ("$($t.type)" -eq 'm365') { try { Get-VAM365ExpiryWarning (Get-VAM365Settings $t) } catch { '' } }
+        if ($soon) { "🔑 Target '$($t.name)': $soon" }
+        $e = $State.targetErrors["$($t.name)"]   # not Get-VAProp: a name can contain dots
+        if ($e -isnot [System.Collections.IDictionary]) { continue }
+        $since = ConvertTo-VADate $e['since']
+        "📪 Target '$($t.name)' has delivery problems$(if ($since) { " for $(Format-VADuration ($Now - $since))" }): $(Limit-VAText "$($e['error'])" 200)"
+    }
+    @($lines) -join "`n"
 }
 
 function Set-VADigestLastRun {

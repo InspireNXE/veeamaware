@@ -47,6 +47,31 @@
       "url": "https://replace-me.webhook.office.com/",
       "minSeverity": "warning",
       "includeResolved": true
+    },
+    {
+      "_comment": "E-mail over SMTP. Store the password with Set-VeeamAwareSecret.ps1. For a relay that needs no password: security none, and leave out username and passwordFile. See docs/targets.md.",
+      "type": "email",
+      "name": "email",
+      "enabled": false,
+      "server": "mail.example.com",
+      "security": "starttls",
+      "username": "veeam@example.com",
+      "passwordFile": "secrets\\mail-password.json",
+      "from": "veeam@example.com",
+      "to": ["backup-team@example.com"],
+      "minSeverity": "warning"
+    },
+    {
+      "_comment": "E-mail from a Microsoft 365 mailbox, signed in as an app registration. The setup, including limiting the app to one mailbox, is in docs/targets.md.",
+      "type": "m365",
+      "name": "m365",
+      "enabled": false,
+      "tenantId": "00000000-0000-0000-0000-000000000000",
+      "clientId": "00000000-0000-0000-0000-000000000000",
+      "certificateThumbprint": "0000000000000000000000000000000000000000",
+      "from": "veeam@example.com",
+      "to": ["backup-team@example.com"],
+      "minSeverity": "warning"
     }
   ],
   "routing": {

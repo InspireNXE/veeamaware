@@ -193,8 +193,9 @@ function Send-VAEvent {
     Returns the number of targets that accepted it; throws only if every interested target failed.
     $Outages (target name -> outage failures in a row) is kept by a caller that sends many events: a target
     unreachable twice running is skipped, so it does not cost a full retry cycle for every event after that.
+    -Track remembers in the state which targets are failing, for the digest.
     #>
-    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Event, [string[]]$OnlyTargets, [switch]$WhatIf, [hashtable]$Outages)
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)]$Event, [string[]]$OnlyTargets, [switch]$WhatIf, [hashtable]$Outages, [switch]$Track)
     $wanted = @(Get-VATargets $Config | Where-Object {
             (-not $OnlyTargets -or $OnlyTargets -contains $_.name) -and (Test-VATargetWants -Config $Config -Target $_ -Event $Event)
         })
@@ -203,8 +204,8 @@ function Send-VAEvent {
     $errors = @()
     foreach ($t in $wanted) {
         if ($null -ne $Outages -and $Outages[$t.name] -ge 2) {
-            $errors += "$($t.name): skipped, unreachable earlier in this run"
-            Write-VALog "Target '$($t.name)' skipped for '$($Event.title)': unreachable earlier in this run" -Level Error
+            $errors += "$($t.name): skipped, unreachable or misconfigured earlier in this run"
+            Write-VALog "Target '$($t.name)' skipped for '$($Event.title)': unreachable or misconfigured earlier in this run" -Level Error
             continue
         }
         try {
@@ -212,6 +213,11 @@ function Send-VAEvent {
             $output = @(Send-VATargetEvent -Config $Config -Target $t -Event $Event -WhatIf:$WhatIf)
             $ok++
             if ($null -ne $Outages) { $Outages[$t.name] = 0 }
+            # A hook can report "delivered, but" with a custom object that has a TargetWarning. Hooks may output anything
+            # else too, and looking into a foreign object could throw after the delivery.
+            $warning = @($output | Where-Object { $_ -is [System.Management.Automation.PSCustomObject] } | ForEach-Object { Get-VAProp $_ 'TargetWarning' } | Where-Object { $_ }) -join '; '
+            if ($warning) { Write-VALog "Target '$($t.name)': $warning" -Level Warning }
+            if ($Track -and -not $WhatIf) { Set-VATargetResult -Target $t.name -ErrorText $warning }
             if ($WhatIf) {
                 Write-Host "----- WhatIf: $($t.type) target '$($t.name)' would receive:"
                 $output | ForEach-Object { Write-Host $_ }
@@ -220,8 +226,11 @@ function Send-VAEvent {
         }
         catch {
             # Only an outage counts: a rejected event (bad data, bad webhook) says nothing about the next one.
-            if ($null -ne $Outages) { $Outages[$t.name] = if ($_.Exception.Data['Outage']) { [int]$Outages[$t.name] + 1 } else { 0 } }
+            # TargetDown (wrong password, certificate...) would fail for every event: skip the target from now on.
+            if ($null -ne $Outages -and $_.Exception.Data['TargetDown']) { $Outages[$t.name] = 2 }
+            elseif ($null -ne $Outages) { $Outages[$t.name] = if ($_.Exception.Data['Outage']) { [int]$Outages[$t.name] + 1 } else { 0 } }
             $errors += "$($t.name): $($_.Exception.Message)"
+            if ($Track -and -not $WhatIf) { Set-VATargetResult -Target $t.name -ErrorText $_.Exception.Message }
             Write-VALog "Target '$($t.name)' failed for '$($Event.title)': $($_.Exception.Message)" -Level Error
         }
     }

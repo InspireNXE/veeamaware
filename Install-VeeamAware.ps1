@@ -134,6 +134,136 @@ function Read-Text([string]$Prompt, [string]$Current, [string]$Pattern, [string]
         Write-VAWarn $Hint
     }
 }
+function Read-EmailOptions([string]$SecretName) {
+    <# Everything an e-mail target needs, checked against the mail server. $null when cancelled. The password comes back as "secret". #>
+    $o = @{}
+    $server = Read-Text 'Mail server' '' '^[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$|^[0-9A-Fa-f:]+$|^$' 'A server name such as mail.example.com.' 'blank to cancel'
+    if (-not $server) { return }
+    $o.server = $server
+    $is365 = $server -match '(^|\.)(office365\.(com|us)|outlook\.com)$'
+    Write-VAOption 1 'STARTTLS, usually port 587' 'or 25 and no username, for a Microsoft 365 connector'
+    Write-VAOption 2 'TLS, usually port 465'
+    Write-VAOption 3 'No encryption or password, usually port 25' "a relay that trusts this server's IP address"
+    $o.security = @('starttls', 'tls', 'none')[[int](Read-Choice 'Connection' @('1', '2', '3') '1') - 1]
+    $o.port = Read-Number 'Port' ((Get-VAEmailSettings $o).Port) 1 65535
+    $password = ''; $secure = $null
+    if ($is365) { Write-VAHint "No username: Microsoft 365 no longer takes passwords here, so this works only with a connector for this server's IP address." }
+    elseif ($o.security -ne 'none') {
+        Write-VAHint 'Best is an account used only for these mails: an administrator of this server could recover its password.'
+        $user = Read-VAInput 'Username' '' 'blank for none'
+        if ($user) {
+            $o.username = $user
+            Write-Host '  Password: ' -NoNewline
+            $secure = Read-Host -AsSecureString
+            if (-not $secure.Length) { Write-VAWarn 'No password, so this target was not added.'; return }
+            $password = [pscredential]::new('x', $secure).GetNetworkCredential().Password
+        }
+    }
+    $suggest = if (Test-VAEmailAddress $o['username']) { $o.username } else { '' }
+    while (-not $o['from']) {
+        $a = Read-VAInput 'From' $suggest; if (-not $a) { $a = $suggest }
+        if (Test-VAEmailAddress $a) { $o.from = $a } else { Write-VAWarn 'An e-mail address, please (without accents or umlauts).' }
+    }
+    $o.to = @(Read-MailTo)
+    while ($true) {
+        Write-VAHint 'Checking the mail server…'
+        try { Close-VASmtp (Connect-VASmtp -Settings (Get-VAEmailSettings $o) -Password $password) -Quit; Write-VADone "Connected$(if ($password) { ' and signed in' })."; break }
+        catch {
+            Write-VAWarn $_.Exception.Message
+            $sha = $_.Exception.Data['CertSha256']
+            if ($sha -and -not $o['certificateSha256']) {
+                Write-VAHint 'Normal for a self-signed certificate or an internal server name.'
+                Write-VAOption 1 'Trust only this certificate' 'compare the fingerprint with the server first; needs updating when it is renewed'
+                Write-VAOption 2 'Accept any certificate' 'survives renewals, but someone on the network could pose as the server and read the password'
+                Write-VAOption 3 'Neither'
+                $c = Read-Choice 'Certificate' @('1', '2', '3') '3'
+                if ($c -eq '1') { $o.certificateSha256 = $sha; continue }
+                if ($c -eq '2') { $o.allowUntrustedCertificate = $true; continue }
+            }
+            if ($_.Exception.Data['SignIn'] -and (Read-YesNo 'Type the username and password again' $true)) {
+                $user = Read-VAInput 'Username' $o.username; if ($user) { $o.username = $user }
+                Write-Host '  Password: ' -NoNewline
+                $again = Read-Host -AsSecureString
+                if ($again.Length) { $secure = $again; $password = [pscredential]::new('x', $secure).GetNetworkCredential().Password }
+                continue
+            }
+            if (Read-YesNo 'Save it anyway' $false 'n = cancel') { break }
+            return
+        }
+    }
+    if ($secure) { $o.passwordFile = "secrets\$SecretName-password.json"; $o.secret = $secure }
+    return $o
+}
+function Read-MailTo {
+    while ($true) {
+        $to = @((Read-VAInput 'To' '' 'several: separate with commas') -split '[\s,;]+' | Where-Object { $_ })
+        $bad = @($to | Where-Object { -not (Test-VAEmailAddress $_) })
+        if ($to -and -not $bad) { return $to }
+        Write-VAWarn $(if ($bad) { "Not an e-mail address: $($bad -join ', ')" } else { 'At least one address, please.' })
+    }
+}
+function Read-M365Options([string]$SecretName) {
+    <# Everything an m365 target needs, checked by signing in. $null when cancelled. A client secret comes back as "secret". #>
+    $guid = '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
+    $o = @{}
+    $tenant = Read-Text 'Directory (tenant) ID' '' "$guid|^$" "The ID from the app registration's Overview page." 'blank to cancel'
+    if (-not $tenant) { return }
+    $o.tenantId = $tenant
+    while (-not $o['clientId']) { $o.clientId = Read-Text 'Application (client) ID' '' "$guid|^$" "The ID from the app registration's Overview page." }
+    while (-not $o['from']) { $a = Read-VAInput 'From' '' 'the mailbox to send from'; if (Test-VAEmailAddress $a) { $o.from = $a } else { Write-VAWarn 'An e-mail address, please.' } }
+    $o.to = @(Read-MailTo)
+    Write-VAOption 1 'Make a certificate now' 'recommended: its key cannot be copied off this server'
+    Write-VAOption 2 'Use a certificate that is already in LocalMachine\My'
+    Write-VAOption 3 'Use a client secret'
+    $how = Read-Choice 'Sign in with' @('1', '2', '3') '1'
+    $made = $null; $cer = $null; $probe = $null; $keep = $false
+    try {
+        if ($how -eq '1') {
+            $cert = New-SelfSignedCertificate -Subject 'CN=VeeamAware mail' -CertStoreLocation 'Cert:\LocalMachine\My' -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 2048 `
+                -KeyUsage DigitalSignature -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(2)
+            $made = "$($cert.Thumbprint)"; $o.certificateThumbprint = $made
+            $cer = Resolve-VAPath "config\m365-$($made.Substring(0, 8)).cer"
+            [System.IO.File]::WriteAllBytes($cer, (Get-Item -LiteralPath "Cert:\LocalMachine\My\$made").RawData)
+            Write-VADone "Certificate made, valid for two years. Its public part: $cer"
+            Write-VAHint 'Upload that file in Microsoft Entra: App registrations → your app → Certificates & secrets → Certificates → Upload certificate.'
+            $null = Read-VAInput 'Press Enter once it is uploaded' ''
+        }
+        elseif ($how -eq '2') {
+            while (-not $o['certificateThumbprint']) {
+                $t = (Read-VAInput 'Thumbprint' '' 'blank to cancel') -replace '[^0-9A-Fa-f]', ''
+                if (-not $t) { return }
+                try { $null = Get-VAM365Certificate $t; $o.certificateThumbprint = $t } catch { Write-VAWarn $_.Exception.Message }
+            }
+        }
+        else {
+            Write-VAHint 'The secret is encrypted on this server. Note when it expires: mail stops that day, and VeeamAware cannot see the date.'
+            Write-Host '  Client secret (its value, not its ID): ' -NoNewline
+            $o.secret = Read-Host -AsSecureString
+            if (-not $o.secret.Length) { Write-VAWarn 'No secret, so this target was not added.'; return }
+            # A copy to sign in with now; the real file is written once the target is added.
+            $probe = Resolve-VAPath "secrets\$SecretName-check.json"
+            Save-VASecret -Secret $o.secret -Path $probe
+            $o.secretFile = $probe
+        }
+        while ($true) {
+            Write-VAHint 'Signing in to Microsoft 365…'
+            try { $null = Get-VAM365Token -Settings (Get-VAM365Settings $o) -Fresh; Write-VADone 'Signed in. Whether it may send from the mailbox shows with the test message.'; break }
+            catch { Write-VAWarn $_.Exception.Message }
+            $c = Read-Choice 'Try again' @('y', 'n', 's') 'y' 'a new certificate can take a minute; y/n, s = save it anyway'
+            if ($c -eq 's') { break }
+            if ($c -eq 'n') { return }
+        }
+        $keep = $true
+    }
+    finally {
+        if ($probe) { Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue }
+        if ($made -and -not $keep) { Remove-Item -LiteralPath "Cert:\LocalMachine\My\$made" -DeleteKey -ErrorAction SilentlyContinue   # -DeleteKey: the key stays on disk otherwise
+            if ($cer) { Remove-Item -LiteralPath $cer -ErrorAction SilentlyContinue }
+            Write-VAHint 'The new certificate was removed again.' }
+    }
+    if ($o['secret']) { $o.secretFile = "secrets\$SecretName-secret.json" }
+    return $o
+}
 function Read-NewTarget {
     $types = @((Get-VASetupTypes).Keys)
     Write-Host ''
@@ -141,13 +271,24 @@ function Read-NewTarget {
     $type = $types[[int](Read-Choice 'Type' @(1..$types.Count | ForEach-Object { "$_" }) '1') - 1]
     $spec = (Get-VASetupTypes)[$type]
     Write-VAHint $spec.Hint
-    while ($true) {
+    $options = @{}
+    if ($type -eq 'email') {
+        $options = Read-EmailOptions "email-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+        if (-not $options) { return }
+        $url = "smtp://$($options.server):$($options.port)"
+    }
+    elseif ($type -eq 'm365') {
+        $options = Read-M365Options "m365-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+        if (-not $options) { return }
+        $url = "m365://$($options.from)"
+    }
+    else { while ($true) {
         $url = Read-VAInput 'URL' '' 'blank to cancel'
         if (-not $url) { return }
         $problem = Test-VASetupTarget -Json $json -Type $type -Name (Get-VAFreeTargetName $json $type) -Url $url
         if (-not $problem) { break }
         Write-VAWarn $problem
-    }
+    } }
     $default = Get-VAFreeTargetName $json $type
     Write-VAHint "The label is how rules and digests refer to this target. It isn't shown in the channel."
     while ($true) {
@@ -156,7 +297,6 @@ function Read-NewTarget {
         if (-not $problem) { break }
         Write-VAWarn $problem
     }
-    $options = @{}
     if ($type -eq 'discord') {
         while ($true) {
             $as = Read-VAInput 'Posts as' 'VeeamAware' 'the name shown on messages'; if (-not $as) { $as = 'VeeamAware' }
@@ -169,7 +309,7 @@ function Read-NewTarget {
     Write-Host ''
     $sevs = @((Get-VASetupSeverities).Keys)
     for ($i = 0; $i -lt $sevs.Count; $i++) { Write-VAOption ($i + 1) (Get-VASetupSeverities)[$sevs[$i]] }
-    $sev = $sevs[[int](Read-Choice 'Send' @('1', '2', '3') '1') - 1]
+    $sev = $sevs[[int](Read-Choice 'Send' @('1', '2', '3') $(if ($type -in 'email', 'm365') { '2' } else { '1' })) - 1]   # a mail per good job gets ignored
     if ($type -eq 'webhook') {
         foreach ($s in @(@{ Key = 'tokenFile'; Prompt = 'Bearer token'; File = "$name-token.json" }, @{ Key = 'signingSecretFile'; Prompt = 'HMAC signing secret'; File = "$name-hmac.json" })) {
             Write-Host "  $($s.Prompt)" -NoNewline; Write-Host ' (blank for none)' -NoNewline -ForegroundColor DarkGray; Write-Host ': ' -NoNewline
@@ -179,6 +319,11 @@ function Read-NewTarget {
                 $options[$s.Key] = "secrets\$($s.File)"
             }
         }
+    }
+    # Saved only now, so that stopping at an earlier question leaves no password file behind.
+    if ($options['secret']) {
+        $file = if ($type -eq 'm365') { $options.secretFile } else { $options.passwordFile }
+        Save-VASecret -Secret $options.secret -Path (Resolve-VAPath $file); $options.Remove('secret')
     }
     $added = Add-VASetupTarget -Json $json -Type $type -Name $name -Url $url -MinSeverity $sev -Options $options
     Write-VADone "Added '$added'."
@@ -204,7 +349,7 @@ function Edit-Mentions([string]$Name) {
 
 function Edit-Targets {
     Write-VAHeading 'Notification targets'
-    Write-VAHint 'Where alerts and digests go: Discord channels, Teams channels, JSON webhooks.'
+    Write-VAHint 'Where alerts and digests go: Discord channels, Teams channels, e-mail, JSON webhooks.'
     while ($true) {
         Write-Host ''
         $list = @(Show-Targets)
@@ -460,11 +605,12 @@ $jsonAfter = $json | ConvertTo-Json -Depth 20
 if ($changed -or $jsonAfter -ne $jsonBefore) {
     $jsonAfter | Set-Content $configPath -Encoding utf8NoBOM
     Write-VADone "Saved $configPath"
-    foreach ($f in @(Remove-VASetupOrphanSecrets -Json $json -Candidates $removedSecrets)) {
-        Write-VADone "Deleted $([IO.Path]::GetRelativePath($root, $f)); no target uses it any more."
-    }
 }
 else { Write-VAHint 'Settings unchanged.' }
+# Also when nothing changed in the end: a target added and removed again leaves its secret behind.
+foreach ($f in @(Remove-VASetupOrphanSecrets -Json $json -Candidates $removedSecrets)) {
+    Write-VADone "Deleted $([IO.Path]::GetRelativePath($root, $f)); no target uses it any more."
+}
 $config = Get-VAConfig -Path $configPath -AllowNoTargets
 foreach ($m in @(Get-VAConfigMigrations)) { Write-VAHint "Config: $m" }
 foreach ($w in @(Get-VAConfigWarnings)) { Write-VAWarn "Config: $w" }
@@ -510,7 +656,7 @@ if (-not $SkipTest -and -not $Update) {
     }
     finally { Disconnect-VASource }
     Write-VADone "Reading VBR through $sourceText. $($recent.Count) session(s) in the last 24 hours."
-    if (@(Get-VATargets $config).Count) { & (Join-Path $root 'Test-VeeamAwareTarget.ps1') -ConfigPath $configPath -SourceText $sourceText }
+    if (@(Get-VATargets $config).Count) { & (Join-Path $root 'Test-VeeamAwareTarget.ps1') -ConfigPath $configPath -SourceText $sourceText -NoPrompt:(-not $interactive) }
     else { Write-VAWarn 'No targets configured yet: run .\Install-VeeamAware.ps1 again and add one, then .\Test-VeeamAwareTarget.ps1.' }
 }
 

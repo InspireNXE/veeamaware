@@ -159,6 +159,8 @@ try {
                 # Not with the watcher's checks off: that state would only go stale ("Watcher last completed 9 days ago").
                 $healthNote = if ($config.watch.enabled) { Get-VAHealthNote -State $state -IntervalMinutes $config.watch.intervalMinutes } else { '🩺 Watcher checks are switched off (watch.enabled)' }
                 if ($healthNote) { $report['note'] = if ($report['note']) { "$healthNote`n$($report['note'])" } else { $healthNote } }
+                $targetNote = Get-VATargetNote -Config $config -State $state
+                if ($targetNote) { $report['note'] = if ($report['note']) { "$targetNote`n$($report['note'])" } else { $targetNote } }
                 & $lap 'report build'
                 $all = @($agentSummaries | ForEach-Object Result) + @($shownOther | ForEach-Object { "$(Get-VAProp $_ 'result.result')" })
                 $counts = @{
@@ -173,7 +175,7 @@ try {
                 if (-not $targets) { Write-VALog "Digest '$($run.Name)' has no matching targets; nothing sent." -Level Warning }
                 else {
                     $evt = New-VADigestEvent -Name $run.Name -Report $report -From $run.From -To $run.To -Counts $counts
-                    $sent = Send-VAEvent -Config $config -Event $evt -OnlyTargets $targets -WhatIf:$WhatIf
+                    $sent = Send-VAEvent -Config $config -Event $evt -OnlyTargets $targets -WhatIf:$WhatIf -Track
                     & $lap 'send'
                     Write-VALog "Digest '$($run.Name)' sent to $sent target(s): $($counts.total) session(s), $($agentSummaries.Count) agent session(s)"
                 }

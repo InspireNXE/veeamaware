@@ -76,7 +76,7 @@ $outages = @{}   # target name -> times unreachable in a row (Send-VAEvent skips
 $deliver = {
     param($e)
     if ("$(Get-VAProp $e.details 'check' '')" -eq 'flapping') { Write-VALog "Flapping: $($e.title)" -Level Warning }
-    $script:sent += Send-VAEvent -Config $config -Event $e -WhatIf:$WhatIf -Outages $outages
+    $script:sent += Send-VAEvent -Config $config -Event $e -WhatIf:$WhatIf -Outages $outages -Track
 }
 
 function Send-WatchEvent($Evt) {

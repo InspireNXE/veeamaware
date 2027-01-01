@@ -13,7 +13,13 @@ $script:VASetupTypes = [ordered]@{
         Pattern = '^https://\S+$'; Example = 'https://...' }
     webhook = @{ Label = 'Generic JSON webhook (n8n, Home Assistant, your own API)'; Hint = 'Receives veeamaware.event/v1 JSON by POST'
         Pattern = '^https?://\S+$'; Example = 'https://n8n.example.com/webhook/veeam' }
+    # No URL of its own: smtp://server:port stands in for one here and is never written to the config.
+    email   = @{ Label = 'E-mail (your mail server, or a relay)'; Hint = 'Sent over SMTP. The password is encrypted on this server and never stored in config.json.'
+        Pattern = '^smtp://\S+$'; Example = 'smtp://mail.example.com:587' }
+    m365    = @{ Label = 'E-mail from a Microsoft 365 mailbox'; Hint = 'Needs an app registration in Microsoft Entra: see docs\targets.md, "Microsoft 365". For a connector that trusts this server''s IP address, choose the other e-mail type.'
+        Pattern = '^m365://\S+$'; Example = 'm365://veeam@example.com' }
 }
+$script:VASetupMailTypes = @('email', 'm365')
 $script:VASetupSeverities = [ordered]@{ info = 'Everything (successes too)'; warning = 'Warnings and failures'; critical = 'Failures only' }
 
 function Test-VAPlaceholderUrl { param([AllowNull()][string]$Url) "$Url" -notmatch '^https?://' -or "$Url" -match 'replace-me' }
@@ -21,7 +27,8 @@ function Test-VAPlaceholderUrl { param([AllowNull()][string]$Url) "$Url" -notmat
 function Format-VAMaskedUrl {
     <# "https://discord.com/…" — enough to recognise a target without printing the token. #>
     param([string]$Url)
-    if ("$Url" -match '^(https?://[^/?#]+)') { "$($Matches[1])/…" } else { '(not set)' }
+    if ("$Url" -match '^(?:smtp|m365)://(.+)$') { $Matches[1] }
+    elseif ("$Url" -match '^(https?://[^/?#]+)') { "$($Matches[1])/…" } else { '(not set)' }
 }
 
 function Get-VASetupTargets {
@@ -34,7 +41,10 @@ function Get-VASetupTargets {
     foreach ($t in @(Get-VAProp $Json 'targets' @())) {
         if (-not $t -or -not (Get-VAProp $t 'enabled' $true)) { continue }
         $url = "$(Get-VAProp $t 'url' (Get-VAProp $t 'webhookUrl' ''))"
-        [pscustomobject]@{ Name = "$(Get-VAProp $t 'name')"; Type = "$(Get-VAProp $t 'type')"; Url = $url; MinSeverity = "$(Get-VAProp $t 'minSeverity' 'info')"; InBlock = $false }
+        if ("$(Get-VAProp $t 'type')" -eq 'email') { $m = Get-VAEmailSettings (ConvertTo-VAHashtable $t); $url = "smtp://$($m.Server):$($m.Port)" }
+        if ("$(Get-VAProp $t 'type')" -eq 'm365') { $url = "m365://$(Get-VAProp $t 'from' '')" }
+        [pscustomobject]@{ Name = "$(Get-VAProp $t 'name')"; Type = "$(Get-VAProp $t 'type')"; Url = $url; InBlock = $false
+            MinSeverity = "$(Get-VAProp $t 'minSeverity' $(if ("$(Get-VAProp $t 'type')" -in $script:VASetupMailTypes) { 'warning' } else { 'info' }))" }
     }
 }
 
@@ -42,6 +52,8 @@ function Test-VAExampleTarget {
     <# $true for a shipped example entry (placeholder or example.com URL), which setup may replace. Setup only:
        Test-VAPlaceholderUrl is shared with the Validate blocks, which must not treat example.com as unset. #>
     param($Target)
+    if ("$(Get-VAProp $Target 'type')" -eq 'email') { return ("$(Get-VAProp $Target 'server')" -match '(^|\.)example\.(com|org|net)$') }
+    if ("$(Get-VAProp $Target 'type')" -eq 'm365') { return ("$(Get-VAProp $Target 'from')" -match '@(.*\.)?example\.(com|org|net)$') }
     $url = "$(Get-VAProp $Target 'url' (Get-VAProp $Target 'webhookUrl' ''))"
     if (Test-VAPlaceholderUrl $url) { return $true }
     try { $h = ([uri]$url).Host } catch { return $false }
@@ -72,6 +84,7 @@ function Test-VASetupTarget {
     if ("$Name" -notmatch '^[A-Za-z0-9][\w.-]*$') { return 'Names use letters, digits, dot, dash and underscore.' }
     if (@(Get-VASetupTargets $Json | Where-Object Name -eq $Name).Count) { return "A target named '$Name' already exists." }
     if (@(Get-VAKeptDisabledNames $Json) -contains $Name) { return "A target named '$Name' already exists (switched off)." }
+    if ($Type -in $script:VASetupMailTypes) { return }   # one mail server or mailbox can serve several targets
     $dup = @(Get-VASetupTargets $Json | Where-Object { $_.Url.TrimEnd('/') -eq "$Url".Trim().TrimEnd('/') })
     if ($dup.Count) { return "Target '$($dup[0].Name)' already posts to that URL." }
 }
@@ -92,6 +105,10 @@ function Add-VASetupTarget {
     $problem = Test-VASetupTarget -Json $Json -Type $Type -Name $Name -Url $Url
     if ($problem) { throw $problem }
     $Url = $Url.Trim()
+    if ($Type -in $script:VASetupMailTypes) {
+        $bad = @(if ($Type -eq 'email') { Get-VAEmailProblems (Get-VAEmailSettings $Options) } else { Get-VAM365Problems (Get-VAM365Settings $Options) })
+        if ($bad) { throw "E-mail target '$Name': $($bad -join ' ') Add it with the installer's menu or in config.json (docs\targets.md)." }
+    }
 
     # The first Discord target named "discord" fills the top-level block (keeping its mentions etc.).
     $d = Get-VAProp $Json 'discord'
@@ -105,7 +122,7 @@ function Add-VASetupTarget {
     }
 
     $entry = [ordered]@{ type = $Type; name = $Name; enabled = $true }
-    if ($Type -eq 'discord') { $entry.webhookUrl = $Url } else { $entry.url = $Url }
+    if ($Type -eq 'discord') { $entry.webhookUrl = $Url } elseif ($Type -notin $script:VASetupMailTypes) { $entry.url = $Url }
     $entry.minSeverity = $MinSeverity
     foreach ($k in $Options.Keys) { $entry[$k] = $Options[$k] }
     # A disabled shipped example with this name is replaced rather than duplicated. Test-VASetupTarget has
@@ -114,6 +131,18 @@ function Add-VASetupTarget {
     $list += [pscustomobject]$entry
     $Json | Add-Member targets $list -Force
     return $Name
+}
+
+function Set-VASetupCertificate {
+    <# Saves the certificate an e-mail target trusts in config.json; an empty -Sha256 goes back to the normal check. #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Name, [string]$Sha256)
+    $json = Get-Content -Raw $Path | ConvertFrom-Json
+    $t = @(Get-VAProp $json 'targets' @() | Where-Object { $_ -and "$(Get-VAProp $_ 'name')" -eq $Name -and "$(Get-VAProp $_ 'type')" -eq 'email' })
+    if ($t.Count -ne 1) { throw "No e-mail target named '$Name' in $Path." }
+    if ($Sha256) { $t[0] | Add-Member certificateSha256 $Sha256 -Force }
+    # The normal check means just that: without the fingerprint, a left-over "accept any" would take over.
+    else { foreach ($k in 'certificateSha256', 'allowUntrustedCertificate') { $t[0].PSObject.Properties.Remove($k) } }
+    $json | ConvertTo-Json -Depth 20 | Set-Content $Path -Encoding utf8NoBOM
 }
 
 function Remove-VASetupTarget {
@@ -137,7 +166,7 @@ function Get-VASetupSecretFiles {
     param([Parameter(Mandatory)]$Json, [string]$Name)
     $targets = @(Get-VAProp $Json 'targets' @() | Where-Object { $_ })
     if ($Name) { $targets = @($targets | Where-Object { "$(Get-VAProp $_ 'name')" -eq $Name }) }
-    $files = @(foreach ($t in $targets) { foreach ($k in 'tokenFile', 'signingSecretFile') { "$(Get-VAProp $t $k '')" } })
+    $files = @(foreach ($t in $targets) { foreach ($k in 'tokenFile', 'signingSecretFile', 'passwordFile', 'secretFile') { "$(Get-VAProp $t $k '')" } })
     if (-not $Name) { $files += "$(Get-VASetupValue $Json 'vbr.credentialFile' 'secrets\vbr-credential.json')" }
     @($files | Where-Object { $_ })
 }

@@ -3,7 +3,7 @@
 [![tests](https://github.com/inspirenxe/veeamaware/actions/workflows/tests.yml/badge.svg)](https://github.com/inspirenxe/veeamaware/actions/workflows/tests.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Notifications for **Veeam Backup & Replication v13** on Windows, sent to **Discord**, **Microsoft Teams** or any **JSON webhook**.
+Notifications for **Veeam Backup & Replication v13** on Windows, sent to **Discord**, **Microsoft Teams**, **e-mail** or any **JSON webhook**.
 
 - Works on **Community Edition**, with nothing extra to install: VBR 13 already has everything it needs.
 - Never slows down or fails a backup job.
@@ -102,6 +102,7 @@ You need:
 - **A webhook URL** for each place you want notifications:
   - **Discord:** channel settings → Integrations → Webhooks → New Webhook → copy the URL.
   - **Teams:** the channel's **⋯** menu → Workflows → *Post to a channel when a webhook request is received* → copy the URL.
+  - **E-mail** needs no URL, but a mail server ([details](docs/targets.md#e-mail)) or an app registration in [Microsoft 365](docs/targets.md#microsoft-365). E-mail needs 0.2.0, for now a preview release: see [Update](#update) for switching to previews.
   - **Anything else:** a URL that accepts a JSON POST.
 
 You don't need to install PowerShell 7: VBR 13 already did.
@@ -260,6 +261,8 @@ What has been run against a real server so far:
 | Microsoft Teams | Tested: connection card, job report, digest |
 | Server health | Service outages, reminders and recovery, stuck sessions, watcher failures, and a real VBR 13 upgrade from the ISO, tested live. Flapping only in the offline tests. |
 | Generic webhook | Offline tests only (payload, headers, signing) |
+| E-mail over SMTP | Tested against a simulated mail server only |
+| E-mail from Microsoft 365 | Tested against simulated Microsoft answers only |
 | REST data source on a licensed edition | Built against the documented API, not yet tried on a licensed server |
 | VBR 13.0.x | Should work, but not yet tried on a real 13.0 server. If something is blank or wrong, attach the output of `tools\Probe-VeeamPowerShell.ps1` to an issue. |
 

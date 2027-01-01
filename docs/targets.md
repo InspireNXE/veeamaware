@@ -2,7 +2,7 @@
 
 A target is somewhere VeeamAware sends notifications. The installer adds and removes them for you; this page covers the details and what you can set by hand in `config\config.json`.
 
-**On this page:** [Target types](#target-types) · [Options for every target](#options-for-every-target) · [More than one channel](#more-than-one-channel) · [Discord](#discord) · [Microsoft Teams](#microsoft-teams) · [Generic webhook](#generic-webhook) · [Testing](#testing)
+**On this page:** [Target types](#target-types) · [Options for every target](#options-for-every-target) · [More than one channel](#more-than-one-channel) · [Discord](#discord) · [Microsoft Teams](#microsoft-teams) · [E-mail](#e-mail) · [Microsoft 365](#microsoft-365) · [Generic webhook](#generic-webhook) · [Testing](#testing)
 
 ## Target types
 
@@ -10,6 +10,8 @@ A target is somewhere VeeamAware sends notifications. The installer adds and rem
 |---|---|
 | `discord` | Embeds with status badges, coloured tables, mentions, threads |
 | `teams` | An Adaptive Card in a Teams channel. Times show in each reader's time zone. |
+| `email` | HTML mail with a plain-text copy, over SMTP. Times are the backup server's (UTC in the plain-text copy). |
+| `m365` | The same mail, sent from a Microsoft 365 mailbox with an app registration |
 | `webhook` | POSTs the event as JSON to any URL: n8n, Home Assistant, Power Automate, your own API |
 | *plugins* | Any `.ps1` in `plugins\targets\`. See [Writing a target](writing-a-target.md). |
 
@@ -21,7 +23,7 @@ A target with a setting that can't work (a bad URL, an unknown type, a missing s
 
 | Option | Default | Notes |
 |---|---|---|
-| `minSeverity` | `info` | `info` / `warning` / `critical` |
+| `minSeverity` | `info` (`email` and `m365`: `warning`) | `info` / `warning` / `critical` |
 | `kinds` | `["*"]` | Any of `session`, `malware`, `repository`, `analyzer`, `authorization`, `health`, `digest` |
 | `includeResolved` | `true` | Send "problem cleared" events |
 | `includeDeferred` | `false` | Also send sessions that routing sends to the digest, as they finish |
@@ -69,6 +71,102 @@ Discord only notifies people loudly when they're mentioned. Each Discord target 
 
 Workflow webhooks can't @mention people, so Teams has no `mentions` option. Long reports are shortened to fit Teams' 28 KB limit.
 
+## E-mail
+
+The installer asks for everything, signs in to check it, and encrypts the password. By default a mail goes out for warnings, failures, recoveries and digests, but not for every successful job.
+
+With your own mail server:
+
+```json
+{ "type": "email", "name": "mail", "server": "mail.example.com", "security": "starttls",
+  "username": "veeam@example.com", "passwordFile": "secrets\\mail-password.json",
+  "from": "veeam@example.com", "to": ["backup-team@example.com"] }
+```
+
+Through a relay that trusts the backup server's IP address, such as a Microsoft 365 connector, without a password:
+
+```json
+{ "type": "email", "name": "mail", "server": "example-com.mail.protection.outlook.com",
+  "security": "starttls", "port": 25,
+  "from": "veeam@example.com", "to": ["backup-team@example.com"] }
+```
+
+| Option | Default | Notes |
+|---|---|---|
+| `server` | | Required |
+| `security` | `starttls` | `starttls`, `tls` (encrypted from the start) or `none`. With `starttls` the mail isn't sent if the server doesn't offer it. |
+| `port` | `587` / `465` / `25` | For `starttls` / `tls` / `none` |
+| `username`, `passwordFile` | | Leave both out for a relay. Create the file with `C:\VeeamAware\Set-VeeamAwareSecret.ps1 -Path secrets\mail-password.json`. |
+| `from`, `to` | | Required. `to` takes several addresses. |
+| `fromName` | `VeeamAware` | The name shown as the sender |
+| `certificateSha256` | | Trust exactly this server certificate, for a self-signed one. The installer offers to fill it in. |
+| `allowUntrustedCertificate` | `false` | `true` accepts any certificate, so nothing needs updating on renewal. The connection is still encrypted, but nothing proves it's your server: someone on the network could pose as it and read the password. Prefer `certificateSha256`, which also wins if both are set. |
+| `timeoutSeconds` | `30` | |
+
+- **The password** is encrypted with DPAPI, readable only on this machine by SYSTEM and Administrators, and never sent without TLS. An administrator of the backup server can still recover it, so use an account that only sends these mails.
+- **When a certificate trusted by `certificateSha256` is renewed**, mail stops until you approve the new one: run `C:\VeeamAware\Test-VeeamAwareTarget.ps1 -Target mail` as administrator. It shows both fingerprints, asks, saves your answer and sends a test. A certificate from a public authority, or one whose issuer is in the server's Trusted Root Certification Authorities, needs no fingerprint and survives renewals.
+- **Relays** usually listen on port 25, so set `port` when you use `starttls`. For one that doesn't support encryption, use `security: none`; the mail itself then travels unencrypted.
+- **After a refused sign-in** VeeamAware waits 30 minutes before it tries again, so that a wrong password doesn't lock the account. Changing the account or server settings, or saving the password again, ends the wait, and so does a successful `Test-VeeamAwareTarget.ps1`.
+- If the server refuses some of the recipients, the others still get the mail, and the log and the digest name the refused ones.
+- **Microsoft 365** usernames and passwords aren't supported, because Microsoft is switching that sign-in off. Use a connector as above, or the [`m365`](#microsoft-365) target.
+- Subjects start with `[VeeamAware]`, for inbox rules. Alerts, reminders and recoveries about the same problem carry a shared reference, so many mail programs group them.
+
+## Microsoft 365
+
+Sends from a mailbox in your tenant without a connector. VeeamAware signs in as an app, not as a user, so no password or MFA is involved. If you already have a connector for this server's IP address, [`email`](#e-mail) is simpler.
+
+```json
+{ "type": "m365", "name": "m365", "tenantId": "…", "clientId": "…", "certificateThumbprint": "…",
+  "from": "veeam@contoso.com", "to": ["backup-team@contoso.com"] }
+```
+
+**1. Create the app.** In the [Microsoft Entra admin center](https://entra.microsoft.com): **App registrations** → **New registration**, any name, one tenant, no redirect URI. Note the **Application (client) ID** and **Directory (tenant) ID**.
+
+**2. Allow it to send, from one mailbox only.** Don't add the *Mail.Send* permission in Entra: that lets the app send as anybody in the company, and it overrides the limit below. Instead, connect with [Exchange Online PowerShell](https://learn.microsoft.com/powershell/exchange/connect-to-exchange-online-powershell) as an Exchange administrator and run, with your own values:
+
+```powershell
+# Both IDs are on the app's page under Enterprise applications. The Object ID there is not the one under App registrations.
+New-ServicePrincipal -AppId <application id> -ObjectId <object id> -DisplayName 'VeeamAware mail'
+New-ManagementScope -Name 'VeeamAware mailbox' -RecipientRestrictionFilter "PrimarySmtpAddress -eq 'veeam@contoso.com'"
+New-ManagementRoleAssignment -App <application id> -Role 'Application Mail.Send' -CustomResourceScope 'VeeamAware mailbox'
+
+Test-ServicePrincipalAuthorization -Identity <application id> -Resource veeam@contoso.com      # InScope: True
+Test-ServicePrincipalAuthorization -Identity <application id> -Resource someone@contoso.com    # InScope: False
+```
+
+If Exchange asks for it, run `Enable-OrganizationCustomization` once, wait until it has taken effect, and repeat the command that failed.
+
+Microsoft takes 30 minutes to 2 hours to apply changes, so a first test can fail with *403*. The test command above answers at once. See [Microsoft's guide](https://learn.microsoft.com/exchange/permissions-exo/application-rbac).
+
+**3. Add the target in the installer** and choose how the app signs in:
+
+- **Certificate (recommended).** The installer makes one whose key can't be exported from this server and shows you the file to upload under **Certificates & secrets**. It's valid for two years; the digest reminds you in the last month.
+- **Client secret.** Encrypted like the other secrets. Note when it expires, because VeeamAware can't see the date.
+
+| Option | Default | Notes |
+|---|---|---|
+| `tenantId`, `clientId` | | Required |
+| `certificateThumbprint` or `secretFile` | | Exactly one of them. The certificate must be in the computer's Personal store (`LocalMachine\My`). |
+| `from`, `to` | | Required. `from` is the mailbox; `to` takes several addresses. |
+| `mailbox` | `from` | The mailbox's sign-in name (user principal name), if it differs from its address |
+| `timeoutSeconds` | `60` | |
+
+- Sent mails appear in the mailbox's *Sent Items*. Undeliverable notices for wrong addresses arrive in its inbox, not in VeeamAware's log.
+- Removing a target leaves its certificate in the computer's Personal store.
+- Only the worldwide Microsoft 365 cloud is supported, not the US government or China ones.
+
+**Replacing the certificate** before it expires, in an elevated PowerShell 7 window:
+
+```powershell
+$new = New-SelfSignedCertificate -Subject 'CN=VeeamAware mail' -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy NonExportable -KeyAlgorithm RSA -KeyLength 2048 -KeyUsage DigitalSignature -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(2)
+[IO.File]::WriteAllBytes("$HOME\Desktop\veeamaware-mail.cer", (Get-Item "Cert:\LocalMachine\My\$($new.Thumbprint)").RawData)
+$new.Thumbprint
+```
+
+1. Upload the file from your desktop under **Certificates & secrets**, next to the old one.
+2. Put the new thumbprint in `certificateThumbprint` in `config\config.json`, and run `C:\VeeamAware\Test-VeeamAwareTarget.ps1 -Target m365`.
+3. When the test mail arrives, delete the old certificate in Entra and from the computer's Personal store.
+
 ## Generic webhook
 
 ```json
@@ -101,7 +199,7 @@ Each request's body is one event (`veeamaware.event/v1`):
 
 A target with `tokenFile` or `signingSecretFile` must use `https://`. Plain `http://` is only accepted on the local network: `localhost`, private IPv4 addresses, IPv6 loopback, unique-local (`fc00::/7`) and link-local addresses, single-label names and `.local` names. For any other host (an internal name such as `hooks.corp.example`), set `"allowHttp": true` on the target to allow it anyway. Otherwise the target is skipped with a warning.
 
-Deliveries are retried on 429 and 5xx, and one failing target never blocks the others.
+Deliveries are retried on 429 and 5xx, and one failing target never blocks the others. While a target of any type keeps failing, the digest says so, on the targets that still work.
 
 ## Testing
 
